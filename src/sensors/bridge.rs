@@ -36,6 +36,8 @@ pub struct BridgeData {
     pub cpu_temp_c: Option<f32>,
     pub cpu_temp_label: Option<String>,
     pub mobo_temp_c: Option<f32>,
+    /// Used only when the GPU backend itself has no temperature.
+    pub gpu_temp_c: Option<f32>,
 }
 
 pub struct Bridge {
@@ -107,6 +109,21 @@ fn cpu_temp_score(label: &str) -> i32 {
     }
 }
 
+/// Scores GPU temperature labels: the core reading over the hot spot, and
+/// never the memory junction, which runs far hotter and means something else.
+fn gpu_temp_score(label: &str) -> i32 {
+    let l = label.to_ascii_lowercase();
+    if l.contains("memory") || l.contains("vram") || l.contains("mem ") {
+        0
+    } else if l == "gpu core" || l == "gpu temperature" || l == "gpu" || l == "temperature" {
+        100
+    } else if l.contains("hot spot") || l.contains("hotspot") || l.contains("junction") {
+        50
+    } else {
+        30
+    }
+}
+
 /// Picks the probe that actually represents board temperature, rather than one
 /// that happens to sit on the motherboard.
 fn board_temp_score(label: &str) -> i32 {
@@ -130,7 +147,7 @@ mod hwinfo {
     //! header rather than being hardcoded, so a future revision that grows an
     //! element still walks correctly.
 
-    use super::{BridgeData, BridgeSource, cpu_temp_score};
+    use super::{BridgeData, BridgeSource, cpu_temp_score, gpu_temp_score};
     use std::ffi::c_void;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Memory::{FILE_MAP_READ, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile};
@@ -230,6 +247,7 @@ mod hwinfo {
 
             let mut best: Option<(i32, f32, String)> = None;
             let mut mobo: Option<f32> = None;
+            let mut gpu: Option<(i32, f32)> = None;
 
             for i in 0..reading_count {
                 let base = reading_off + i * reading_size;
@@ -244,6 +262,13 @@ mod hwinfo {
                 }
 
                 let sname = sensor_name(sensor_idx);
+                if sname.to_ascii_lowercase().contains("gpu") {
+                    let score = gpu_temp_score(&label);
+                    if score > 0 && gpu.is_none_or(|(s, _)| score > s) {
+                        gpu = Some((score, value));
+                    }
+                    continue;
+                }
                 let mut score = cpu_temp_score(&label);
                 if score > 0 && !sname.to_ascii_lowercase().contains("cpu") {
                     // A label mentioning "CPU" under a non-CPU sensor (a
@@ -265,6 +290,7 @@ mod hwinfo {
                 cpu_temp_c: Some(v),
                 cpu_temp_label: Some(label),
                 mobo_temp_c: mobo,
+                gpu_temp_c: gpu.map(|(_, v)| v),
             })
         })();
 
@@ -299,7 +325,7 @@ mod lhm {
     //! endpoint is always loopback, so there is no TLS or redirect handling to
     //! get wrong.
 
-    use super::{BridgeData, BridgeSource, board_temp_score, cpu_temp_score};
+    use super::{BridgeData, BridgeSource, board_temp_score, cpu_temp_score, gpu_temp_score};
     use serde_json::Value;
     use std::io::{Read, Write};
     use std::net::{TcpStream, ToSocketAddrs};
@@ -309,20 +335,28 @@ mod lhm {
         let body = http_get(url)?;
         let json: Value = serde_json::from_str(&body).ok()?;
 
-        let mut best: Option<(i32, f32, String)> = None;
-        let mut mobo: Option<(i32, f32)> = None;
-        walk(&json, "", &mut best, &mut mobo);
-        let mobo = mobo.map(|(_, v)| v);
+        let mut found = Found::default();
+        walk(&json, "", &mut found);
+        let mobo = found.mobo.map(|(_, v)| v);
+        let gpu = found.gpu.map(|(_, v)| v);
 
-        best.map(|(_, v, label)| BridgeData {
+        found.cpu.map(|(_, v, label)| BridgeData {
             source: BridgeSource::Lhm,
             cpu_temp_c: Some(v),
             cpu_temp_label: Some(label),
             mobo_temp_c: mobo,
+            gpu_temp_c: gpu,
         })
     }
 
-    fn walk(node: &Value, hardware: &str, best: &mut Option<(i32, f32, String)>, mobo: &mut Option<(i32, f32)>) {
+    #[derive(Default)]
+    struct Found {
+        cpu: Option<(i32, f32, String)>,
+        mobo: Option<(i32, f32)>,
+        gpu: Option<(i32, f32)>,
+    }
+
+    fn walk(node: &Value, hardware: &str, found: &mut Found) {
         let text = node.get("Text").and_then(Value::as_str).unwrap_or("");
         let sensor_id = node.get("SensorId").and_then(Value::as_str).unwrap_or("");
         let ty = node.get("Type").and_then(Value::as_str).unwrap_or("");
@@ -337,8 +371,13 @@ mod lhm {
                 || hardware.to_ascii_lowercase().contains("cpu");
             if is_cpu {
                 let score = cpu_temp_score(text).max(20);
-                if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
-                    *best = Some((score, v, text.to_string()));
+                if found.cpu.as_ref().is_none_or(|(s, _, _)| score > *s) {
+                    found.cpu = Some((score, v, text.to_string()));
+                }
+            } else if sensor_id.contains("/gpu-") {
+                let score = gpu_temp_score(text);
+                if score > 0 && found.gpu.is_none_or(|(s, _)| score > s) {
+                    found.gpu = Some((score, v));
                 }
             } else if sensor_id.contains("/lpc/") {
                 // The super-I/O chip exposes a whole row of probes. Its
@@ -347,8 +386,8 @@ mod lhm {
                 // temperature would be quietly misleading; the ambient
                 // "System" probe is the one that means what it says.
                 let score = board_temp_score(text);
-                if score > 0 && mobo.is_none_or(|(s, _)| score > s) {
-                    *mobo = Some((score, v));
+                if score > 0 && found.mobo.is_none_or(|(s, _)| score > s) {
+                    found.mobo = Some((score, v));
                 }
             }
         }
@@ -372,7 +411,7 @@ mod lhm {
         let next_hardware = if ty.is_empty() && !text.is_empty() && !GROUPS.contains(&text) { text } else { hardware };
         if let Some(children) = node.get("Children").and_then(Value::as_array) {
             for c in children {
-                walk(c, next_hardware, best, mobo);
+                walk(c, next_hardware, found);
             }
         }
     }
@@ -416,5 +455,18 @@ mod lhm {
         let text = String::from_utf8_lossy(&raw);
         let body_start = text.find("\r\n\r\n").map(|i| i + 4).or_else(|| text.find("\n\n").map(|i| i + 2))?;
         Some(text[body_start..].to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_gpu_core_beats_the_hot_spot_and_memory_never_counts() {
+        assert!(gpu_temp_score("GPU Core") > gpu_temp_score("GPU Hot Spot"));
+        assert!(gpu_temp_score("GPU Temperature") > gpu_temp_score("GPU Hot Spot Temperature"));
+        assert_eq!(gpu_temp_score("GPU Memory Junction Temperature"), 0);
+        assert_eq!(gpu_temp_score("GPU Memory"), 0);
     }
 }

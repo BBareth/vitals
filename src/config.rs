@@ -11,7 +11,9 @@ pub struct Config {
     pub hotkey: HotkeyCfg,
     pub update: UpdateCfg,
     pub panels: PanelCfg,
+    pub gpu: GpuCfg,
     pub bridge: BridgeCfg,
+    pub appearance: AppearanceCfg,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +56,24 @@ pub struct PanelCfg {
     pub memory: bool,
     pub disk: bool,
     pub network: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GpuCfg {
+    /// auto | nvml | wddm | none
+    pub source: String,
+    /// Empty picks the GPU with the most dedicated memory; otherwise a 1-based
+    /// position in the adapter list or part of the adapter's name.
+    pub adapter: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceCfg {
+    /// A theme file in the config folder (or an absolute path), or the name of
+    /// a built-in theme.
+    pub theme: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +121,18 @@ impl Default for PanelCfg {
     }
 }
 
+impl Default for GpuCfg {
+    fn default() -> Self {
+        Self { source: "auto".into(), adapter: String::new() }
+    }
+}
+
+impl Default for AppearanceCfg {
+    fn default() -> Self {
+        Self { theme: "theme.toml".into() }
+    }
+}
+
 impl Default for BridgeCfg {
     fn default() -> Self {
         Self { source: "auto".into(), lhm_url: "http://127.0.0.1:8085/data.json".into() }
@@ -127,13 +159,17 @@ impl Config {
             let _ = std::fs::write(&path, DEFAULT_TOML);
             return (cfg, None);
         }
-        match std::fs::read_to_string(&path) {
-            Ok(text) => match toml::from_str::<Config>(&text) {
-                Ok(cfg) => (cfg, None),
-                Err(e) => (Config::default(), Some(format!("config.toml is invalid ({e}); using defaults"))),
-            },
-            Err(e) => (Config::default(), Some(format!("could not read config.toml ({e}); using defaults"))),
+        match Self::try_load() {
+            Ok(cfg) => (cfg, None),
+            Err(e) => (Config::default(), Some(format!("{e}; using defaults"))),
         }
+    }
+
+    /// Reads the file without falling back, for reloads: a file caught half
+    /// saved by an editor should leave the running settings alone.
+    pub fn try_load() -> Result<Self, String> {
+        let text = std::fs::read_to_string(config_path()).map_err(|e| format!("could not read config.toml ({e})"))?;
+        toml::from_str::<Config>(&text).map_err(|e| format!("config.toml is invalid ({e})"))
     }
 }
 
@@ -177,7 +213,7 @@ pub fn patch_scalar(key: &str, value: &str) {
 }
 
 pub const DEFAULT_TOML: &str = r#"# Vitals - configuration
-# Edit, then pick "Reload config" from the tray menu (no restart needed).
+# Changes apply as soon as you save this file; no restart needed.
 
 [window]
 monitor       = 2            # 1 = primary display, 2 = second, ...
@@ -203,6 +239,20 @@ gpu       = true
 memory    = true
 disk      = true
 network   = false            # down/up throughput rows
+
+[gpu]
+# auto - NVML for an NVIDIA card, WDDM (works with any GPU) for everything else
+# nvml - NVIDIA only: adds watts against the board limit
+# wddm - any GPU (AMD, Intel, NVIDIA), the same data Task Manager shows
+# none - no GPU readings at all
+source  = "auto"
+adapter = ""                 # empty = the GPU with the most VRAM; or "2", or part of a name like "Radeon"
+
+[appearance]
+# Colours, fonts, sizes and the order and contents of every section live in a
+# theme file. Edit theme.toml (it reloads as soon as you save), or name a
+# built-in: "default", "light", "compact", "strip".
+theme = "theme.toml"
 
 [bridge]
 # CPU package temperature needs kernel-level MSR access, which Vitals

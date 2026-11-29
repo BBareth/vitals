@@ -8,10 +8,13 @@ mod sensors;
 mod ui;
 
 fn main() {
-    // The overlay re-launches itself as the NVML helper; see sensors::gpu.
+    // The overlay re-launches itself as the GPU helper; see sensors::gpu.
+    // `--preview` renders the panel to a PNG instead of opening it.
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some(sensors::gpu::HELPER_ARG) {
-        sensors::gpu::helper_main(&args[1..]);
+    match args.first().map(String::as_str) {
+        Some(sensors::gpu::HELPER_ARG) => sensors::gpu::helper_main(&args[1..]),
+        Some(ui::preview::ARG) => std::process::exit(ui::preview::main(&args[1..])),
+        _ => {}
     }
 
     if let Err(e) = ui::window::run() {

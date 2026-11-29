@@ -1,21 +1,28 @@
-//! NVIDIA GPU telemetry via NVML (nvml.dll ships with the driver).
+//! GPU telemetry for any vendor.
 //!
-//! NVML is the reason this whole app needs no kernel driver: it exposes
-//! temperature, power and clocks to an unprivileged process, which is exactly
-//! the data that requires MSR access on the CPU side.
+//! Two backends feed the same panel:
 //!
-//! NVML is also the one thing that has taken the overlay down. When the NVIDIA
-//! driver is installed or updated, PnP stops nvlddmkm and swaps the DriverStore
-//! folder while the old nvml.dll is still mapped with live device state. The
-//! next call (nvmlDeviceGetUtilizationRates in every captured dump) then reads
-//! freed memory inside nvml.dll and faults with c0000005 instead of returning
-//! an error. A fault inside a foreign DLL cannot be recovered in process, so
-//! NVML never loads into the overlay at all: `vitals.exe --gpu-helper` owns it
-//! and streams one text line per sample over a pipe. If the helper dies, hangs
-//! or loses the device, the supervisor here shows the GPU as restarting and
-//! starts a fresh helper, which loads whatever driver is installed by then.
+//! - **NVML** (`nvml.dll`, ships with the NVIDIA driver): load, temperature,
+//!   VRAM, clock, power in watts against the board limit, and fan.
+//! - **WDDM** (the Windows display driver model, the same kernel interface Task
+//!   Manager reads): load, VRAM, and wherever the driver reports them,
+//!   temperature, clock, power as a share of the limit, and fan speed. It works
+//!   for AMD, Intel and NVIDIA alike and needs nothing installed.
+//!
+//! Neither runs inside the overlay. A driver install or update swaps the
+//! driver underneath any process that has it loaded, and NVML then faults with
+//! c0000005 inside `nvml.dll` on its next call: a fault in a foreign DLL that no
+//! process survives. So `vitals.exe --gpu-helper` owns the GPU and streams one
+//! text line per sample over a pipe. If the helper dies, hangs or loses the
+//! device, the supervisor here shows the GPU as restarting and starts a fresh
+//! helper, which loads whatever driver is installed by then. WDDM queries go
+//! to the kernel rather than a vendor DLL, but they run in the helper too, so
+//! both backends share one tested path.
 
-use std::io::{BufRead, BufReader, Write};
+mod helper;
+mod wddm;
+
+use std::io::{BufRead, BufReader};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
@@ -24,20 +31,48 @@ use std::time::{Duration, Instant};
 
 use crate::diag;
 
-#[derive(Clone, Debug, Default)]
+pub use helper::helper_main;
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct GpuStats {
     pub util_percent: f32,
     pub temp_c: Option<f32>,
     pub mem_used_bytes: u64,
     pub mem_total_bytes: u64,
     pub mem_percent: f32,
+    /// Board power in watts (NVML).
     pub power_w: Option<f32>,
     pub power_limit_w: Option<f32>,
+    /// Power as a share of the limit, for drivers that report no watts (WDDM).
+    pub power_percent: Option<f32>,
     pub core_clock_mhz: Option<u32>,
     pub fan_percent: Option<f32>,
+    pub fan_rpm: Option<u32>,
 }
 
-/// Command-line switch that turns vitals.exe into the NVML helper.
+/// Which GPU the helper is reading and how.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpuInfo {
+    /// `nvml` or `wddm`.
+    pub backend: String,
+    /// `nvidia`, `amd`, `intel` or `other`.
+    pub vendor: String,
+    pub name: String,
+}
+
+/// What the helper should read. Changing any of it restarts the helper.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuSettings {
+    /// False when the GPU section is switched off: no helper runs at all.
+    pub enabled: bool,
+    /// `auto`, `nvml`, `wddm` or `none`.
+    pub source: String,
+    /// Empty for automatic, a 1-based number, or part of the adapter's name.
+    pub adapter: String,
+    pub interval_ms: u64,
+}
+
+/// Command-line switch that turns vitals.exe into the GPU helper.
 pub const HELPER_ARG: &str = "--gpu-helper";
 
 /// Helper exit codes, so the supervisor can tell a missing GPU from a crash.
@@ -45,7 +80,7 @@ const EXIT_INIT_FAILED: i32 = 2;
 const EXIT_DEVICE_LOST: i32 = 3;
 
 /// Consecutive failed device reads before the helper gives up and exits, so the
-/// next one re-initialises NVML from scratch.
+/// next one re-initialises from scratch.
 const MAX_DEVICE_FAILURES: u32 = 3;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -56,6 +91,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 struct Shared {
     stats: Option<GpuStats>,
+    info: Option<GpuInfo>,
     /// When the last sample arrived.
     sample_at: Option<Instant>,
     /// Last sign of life from the current helper (spawn or any line).
@@ -66,10 +102,16 @@ struct Shared {
     /// Earliest time the supervisor may start the next helper.
     next_spawn: Instant,
     backoff: Duration,
-    interval_ms: u64,
+    settings: GpuSettings,
     /// Bumped by `restart`. A helper started under an older generation is
     /// killed, and its exit is logged as requested rather than as a failure.
     restart_gen: u64,
+}
+
+impl Shared {
+    fn active(&self) -> bool {
+        self.settings.enabled && self.settings.source != "none"
+    }
 }
 
 pub struct GpuReader {
@@ -77,17 +119,19 @@ pub struct GpuReader {
 }
 
 impl GpuReader {
-    pub fn new(interval_ms: u64) -> Self {
+    pub fn new(mut settings: GpuSettings) -> Self {
+        settings.interval_ms = settings.interval_ms.max(200);
         let now = Instant::now();
         let shared = Arc::new(Mutex::new(Shared {
             stats: None,
+            info: None,
             sample_at: None,
             alive_at: now,
             status: Some("starting".into()),
             child: None,
             next_spawn: now,
             backoff: Duration::from_secs(1),
-            interval_ms: interval_ms.max(200),
+            settings,
             restart_gen: 0,
         }));
         let job = KillOnCloseJob::new();
@@ -103,8 +147,10 @@ impl GpuReader {
         // numbers instead of a "starting" placeholder.
         let deadline = Instant::now() + Duration::from_millis(1500);
         while Instant::now() < deadline {
-            let ready =
-                shared.lock().map(|g| g.sample_at.is_some() || g.status.as_deref() != Some("starting")).unwrap_or(true);
+            let ready = shared
+                .lock()
+                .map(|g| !g.active() || g.sample_at.is_some() || g.status.as_deref() != Some("starting"))
+                .unwrap_or(true);
             if ready {
                 break;
             }
@@ -116,11 +162,11 @@ impl GpuReader {
 
     pub fn read(&self) -> Option<GpuStats> {
         let mut g = self.shared.lock().ok()?;
-        let interval = Duration::from_millis(g.interval_ms);
+        let interval = Duration::from_millis(g.settings.interval_ms);
         let stale_after = (interval * 3).max(Duration::from_secs(3));
         let hung_after = (interval * 5).max(Duration::from_secs(10));
 
-        // An NVML call that blocks forever (seen when the driver is half
+        // A driver call that blocks forever (seen when the driver is half
         // installed) would leave the panel frozen; kill the helper instead.
         if g.child.is_some() && g.alive_at.elapsed() > hung_after {
             diag::log(&format!("GPU helper silent for {}s; killing it", g.alive_at.elapsed().as_secs()));
@@ -136,9 +182,17 @@ impl GpuReader {
         }
     }
 
+    /// The adapter being read, once the helper has said.
+    pub fn info(&self) -> Option<GpuInfo> {
+        self.shared.lock().ok()?.info.clone()
+    }
+
     /// Why the GPU panel is empty, when it is.
     pub fn status(&self) -> Option<String> {
         let g = self.shared.lock().ok()?;
+        if !g.active() {
+            return Some("off".into());
+        }
         if g.sample_at.is_some_and(|t| t.elapsed() <= Duration::from_secs(3)) {
             return None;
         }
@@ -147,41 +201,51 @@ impl GpuReader {
 
     /// Called when a display adapter appears or disappears, which is what a
     /// driver install looks like from user mode. The running helper still has
-    /// the old nvml.dll mapped, so it is stopped before its next poll and a new
+    /// the old driver mapped, so it is stopped before its next poll and a new
     /// one starts once the new driver has had a moment to come up.
     pub fn restart(&self, reason: &str) {
         if let Ok(mut g) = self.shared.lock() {
+            if !g.active() {
+                return;
+            }
             diag::log(&format!("GPU helper restart: {reason}"));
+            restart_locked(&mut g, Duration::from_secs(3));
+        }
+    }
+
+    /// Applies new settings from the config file. Anything that changes what
+    /// the helper reads restarts it straight away.
+    pub fn configure(&self, mut settings: GpuSettings) {
+        settings.interval_ms = settings.interval_ms.max(200);
+        let Ok(mut g) = self.shared.lock() else { return };
+        if g.settings == settings {
+            return;
+        }
+        g.settings = settings;
+        if g.active() {
+            diag::log("GPU helper restart: settings changed");
+            restart_locked(&mut g, Duration::ZERO);
+        } else {
             g.restart_gen += 1;
             if let Some(c) = g.child.as_mut() {
                 let _ = c.kill();
             }
             g.stats = None;
             g.sample_at = None;
-            g.status = Some("restarting".into());
-            g.backoff = Duration::from_secs(1);
-            g.next_spawn = Instant::now() + Duration::from_secs(3);
         }
     }
+}
 
-    pub fn set_interval(&self, interval_ms: u64) {
-        let changed = self
-            .shared
-            .lock()
-            .map(|mut g| {
-                let new = interval_ms.max(200);
-                let changed = g.interval_ms != new;
-                g.interval_ms = new;
-                changed
-            })
-            .unwrap_or(false);
-        if changed {
-            self.restart("update interval changed");
-            if let Ok(mut g) = self.shared.lock() {
-                g.next_spawn = Instant::now();
-            }
-        }
+fn restart_locked(g: &mut Shared, delay: Duration) {
+    g.restart_gen += 1;
+    if let Some(c) = g.child.as_mut() {
+        let _ = c.kill();
     }
+    g.stats = None;
+    g.sample_at = None;
+    g.status = Some("restarting".into());
+    g.backoff = Duration::from_secs(1);
+    g.next_spawn = Instant::now() + delay;
 }
 
 impl Drop for GpuReader {
@@ -199,15 +263,18 @@ fn supervise(shared: Arc<Mutex<Shared>>, job: KillOnCloseJob) {
     let mut last_logged: Option<String> = None;
 
     loop {
-        // Wait until the next helper is due. `restart` can move this later,
-        // so it is re-read each step.
-        let (interval, spawn_gen) = loop {
+        // Wait until the next helper is due and one is wanted at all. Both
+        // `restart` and `configure` can change this, so it is re-read each step.
+        let (settings, spawn_gen) = loop {
             let Ok(g) = shared.lock() else { return };
             let now = Instant::now();
-            if now >= g.next_spawn {
-                break (g.interval_ms, g.restart_gen);
+            if g.active() && now >= g.next_spawn {
+                break (g.settings.clone(), g.restart_gen);
             }
-            let wait = (g.next_spawn - now).min(Duration::from_millis(250));
+            let wait = g
+                .next_spawn
+                .saturating_duration_since(now)
+                .clamp(Duration::from_millis(50), Duration::from_millis(250));
             drop(g);
             std::thread::sleep(wait);
         };
@@ -219,7 +286,9 @@ fn supervise(shared: Arc<Mutex<Shared>>, job: KillOnCloseJob) {
 
         let spawned = Command::new(exe)
             .arg(HELPER_ARG)
-            .arg(interval.to_string())
+            .arg(settings.interval_ms.to_string())
+            .arg(&settings.source)
+            .arg(&settings.adapter)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -267,6 +336,13 @@ fn supervise(shared: Arc<Mutex<Shared>>, job: KillOnCloseJob) {
                         g.sample_at = Some(Instant::now());
                         g.status = None;
                     }
+                } else if let Some(rest) = line.strip_prefix("N ") {
+                    if let Some(info) = parse_info(rest) {
+                        if g.info.as_ref() != Some(&info) {
+                            diag::log(&format!("GPU: {} via {}", info.name, info.backend));
+                        }
+                        g.info = Some(info);
+                    }
                 } else if let Some(msg) = line.strip_prefix("E ") {
                     g.status = Some(msg.to_string());
                     last_error = Some(msg.to_string());
@@ -287,7 +363,7 @@ fn supervise(shared: Arc<Mutex<Shared>>, job: KillOnCloseJob) {
         g.stats = None;
         g.sample_at = None;
         g.status = Some(match code {
-            Some(EXIT_INIT_FAILED) => last_error.clone().unwrap_or_else(|| "NVML unavailable".into()),
+            Some(EXIT_INIT_FAILED) => last_error.clone().unwrap_or_else(|| "GPU unavailable".into()),
             _ => "restarting".into(),
         });
         // `restart` already set the time the new driver gets to come up.
@@ -300,7 +376,7 @@ fn supervise(shared: Arc<Mutex<Shared>>, job: KillOnCloseJob) {
 
         let what = match code {
             Some(EXIT_INIT_FAILED) => {
-                format!("could not start NVML ({})", last_error.as_deref().unwrap_or("no reason given"))
+                format!("could not read a GPU ({})", last_error.as_deref().unwrap_or("no reason given"))
             }
             Some(EXIT_DEVICE_LOST) => format!("lost the GPU ({})", last_error.as_deref().unwrap_or("no reason given")),
             Some(c) => format!("exited with {}", describe_code(c)),
@@ -312,7 +388,7 @@ fn supervise(shared: Arc<Mutex<Shared>>, job: KillOnCloseJob) {
             if expected { " (requested)" } else { "" },
             (wait.as_millis() as u64).div_ceil(1000)
         );
-        // A PC without an NVIDIA GPU retries every minute; log that once, not
+        // A PC without a usable GPU retries every minute; log that once, not
         // 1440 times a day.
         let key = format!("{what}{expected}");
         if code != Some(EXIT_INIT_FAILED) || last_logged.as_deref() != Some(key.as_str()) {
@@ -356,11 +432,32 @@ fn fmt_duration(d: Duration) -> String {
     }
 }
 
-/// Sample line: `util temp used total power limit core fan`, with `-` for a
-/// value the GPU does not report.
+/// Sample line:
+/// `util temp used total power_w limit_w power_pct core_mhz fan_pct fan_rpm`,
+/// with `-` for a value the GPU or its backend does not report.
+fn format_sample(s: &GpuStats) -> String {
+    fn o<T: std::fmt::Display>(v: Option<T>) -> String {
+        v.map(|v| v.to_string()).unwrap_or_else(|| "-".into())
+    }
+    let f1 = |v: Option<f32>| o(v.map(|w| format!("{w:.1}")));
+    format!(
+        "{} {} {} {} {} {} {} {} {} {}",
+        s.util_percent.round() as u32,
+        f1(s.temp_c),
+        s.mem_used_bytes,
+        s.mem_total_bytes,
+        f1(s.power_w),
+        f1(s.power_limit_w),
+        f1(s.power_percent),
+        o(s.core_clock_mhz),
+        f1(s.fan_percent),
+        o(s.fan_rpm),
+    )
+}
+
 fn parse_sample(rest: &str) -> Option<GpuStats> {
     let f: Vec<&str> = rest.split(' ').collect();
-    if f.len() != 8 {
+    if f.len() != 10 {
         return None;
     }
     fn opt<T: std::str::FromStr>(s: &str) -> Option<T> {
@@ -374,8 +471,10 @@ fn parse_sample(rest: &str) -> Option<GpuStats> {
         mem_percent: 0.0,
         power_w: opt(f[4]),
         power_limit_w: opt(f[5]),
-        core_clock_mhz: opt(f[6]),
-        fan_percent: opt(f[7]),
+        power_percent: opt(f[6]),
+        core_clock_mhz: opt(f[7]),
+        fan_percent: opt(f[8]),
+        fan_rpm: opt(f[9]),
     };
     if g.mem_total_bytes > 0 {
         g.mem_percent = (g.mem_used_bytes as f64 / g.mem_total_bytes as f64 * 100.0) as f32;
@@ -383,8 +482,20 @@ fn parse_sample(rest: &str) -> Option<GpuStats> {
     Some(g)
 }
 
+/// Info line: `backend vendor name with spaces`.
+fn parse_info(rest: &str) -> Option<GpuInfo> {
+    let mut it = rest.splitn(3, ' ');
+    let backend = it.next()?.to_string();
+    let vendor = it.next()?.to_string();
+    let name = it.next().unwrap_or("").trim().to_string();
+    if backend.is_empty() || vendor.is_empty() {
+        return None;
+    }
+    Some(GpuInfo { backend, vendor, name })
+}
+
 /// A job object that kills the helper when the overlay exits for any reason,
-/// including its own crash, so no orphan keeps nvml.dll loaded.
+/// including its own crash, so no orphan keeps a driver DLL loaded.
 struct KillOnCloseJob(Option<isize>);
 
 impl KillOnCloseJob {
@@ -422,175 +533,68 @@ impl KillOnCloseJob {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Helper side: the only code in vitals that touches NVML
-// ---------------------------------------------------------------------------
-
-/// Entry point for `vitals.exe --gpu-helper <interval_ms>`. Never returns.
-pub fn helper_main(args: &[String]) -> ! {
-    use nvml_wrapper::Nvml;
-    use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
-    use nvml_wrapper::error::NvmlError;
-
-    // A crash here is expected to be rare but survivable: keep the Event Log
-    // entry and any LocalDumps dump as evidence, but never show a dialog.
-    unsafe {
-        let _ = windows::Win32::System::ErrorReporting::WerSetFlags(
-            windows::Win32::System::ErrorReporting::WER_FAULT_REPORTING(
-                windows::Win32::System::ErrorReporting::WER_FAULT_REPORTING_NO_UI,
-            ),
-        );
-    }
-
-    let interval = args.first().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1000).max(200);
-    let interval = Duration::from_millis(interval);
-
-    let mut out = std::io::stdout().lock();
-    // A failed write means the overlay is gone, so the helper should be too.
-    macro_rules! emit {
-        ($($t:tt)*) => {
-            if writeln!(out, $($t)*).and_then(|_| out.flush()).is_err() {
-                std::process::exit(0);
-            }
-        };
-    }
-
-    fn short(e: &NvmlError) -> String {
-        match e {
-            NvmlError::LibloadingError(_) | NvmlError::LibraryNotFound => "NVML not found".into(),
-            NvmlError::DriverNotLoaded => "driver not loaded".into(),
-            NvmlError::NoPermission => "no permission".into(),
-            NvmlError::GpuLost => "GPU lost".into(),
-            NvmlError::NotFound | NvmlError::InvalidArg => "no NVIDIA GPU".into(),
-            other => other.to_string(),
-        }
-    }
-
-    let nvml = match Nvml::init() {
-        Ok(n) => n,
-        Err(e) => {
-            emit!("E {}", short(&e));
-            std::process::exit(EXIT_INIT_FAILED);
-        }
-    };
-
-    #[cfg(feature = "crash-test")]
-    let crash_after: Option<u32> =
-        Some(std::env::var("VITALS_GPU_CRASH_AFTER").ok().and_then(|s| s.parse().ok()).unwrap_or(5));
-    #[cfg(feature = "crash-test")]
-    let mut samples: u32 = 0;
-
-    let mut failures = 0u32;
-    let mut ticks = 0u64;
-    loop {
-        let t0 = Instant::now();
-
-        // NVML touches far more memory while initialising than it needs per
-        // sample; give it back once, then occasionally, as the panel does.
-        ticks += 1;
-        if ticks == 3 || ticks.is_multiple_of(600) {
-            unsafe {
-                let _ = windows::Win32::System::ProcessStatus::EmptyWorkingSet(
-                    windows::Win32::System::Threading::GetCurrentProcess(),
-                );
-            }
-        }
-
-        #[cfg(feature = "crash-test")]
-        {
-            samples += 1;
-            if crash_after.is_some_and(|n| samples > n) {
-                // A genuine access violation, the same kind nvml.dll raises.
-                unsafe { std::ptr::read_volatile(0x10usize as *const u64) };
-            }
-        }
-
-        match nvml.device_by_index(0) {
-            Ok(dev) => match dev.utilization_rates() {
-                Ok(u) => {
-                    failures = 0;
-                    let temp = dev.temperature(TemperatureSensor::Gpu).ok();
-                    let (used, total) = dev.memory_info().map(|m| (m.used, m.total)).unwrap_or((0, 0));
-                    let power = dev.power_usage().ok().map(|mw| mw as f32 / 1000.0);
-                    // enforced_power_limit reflects any active cap; fall back to
-                    // the management limit when the driver does not report one.
-                    let limit = dev
-                        .enforced_power_limit()
-                        .or_else(|_| dev.power_management_limit())
-                        .ok()
-                        .map(|mw| mw as f32 / 1000.0);
-                    let core = dev.clock_info(Clock::Graphics).ok();
-                    let fan = dev.fan_speed(0).ok();
-                    emit!(
-                        "G {} {} {} {} {} {} {} {}",
-                        u.gpu,
-                        o(temp),
-                        used,
-                        total,
-                        o(power.map(|w| format!("{w:.1}"))),
-                        o(limit.map(|w| format!("{w:.1}"))),
-                        o(core),
-                        o(fan)
-                    );
-                }
-                Err(e) => {
-                    failures += 1;
-                    emit!("E {}", short(&e));
-                }
-            },
-            Err(e) => {
-                failures += 1;
-                emit!("E {}", short(&e));
-            }
-        }
-        if failures >= MAX_DEVICE_FAILURES {
-            // A stale handle after a GPU reset stays stale; a new process
-            // re-initialises NVML against whatever driver is loaded now.
-            std::process::exit(EXIT_DEVICE_LOST);
-        }
-
-        std::thread::sleep(interval.saturating_sub(t0.elapsed()));
-    }
-}
-
-fn o<T: std::fmt::Display>(v: Option<T>) -> String {
-    v.map(|v| v.to_string()).unwrap_or_else(|| "-".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn parses_a_full_sample() {
-        let g = parse_sample("40 49 2684354560 17094934528 69.5 300.0 2865 30").unwrap();
+        let g = parse_sample("40 49.0 2684354560 17094934528 69.5 300.0 - 2865 30.0 -").unwrap();
         assert_eq!(g.util_percent, 40.0);
         assert_eq!(g.temp_c, Some(49.0));
         assert_eq!(g.mem_used_bytes, 2_684_354_560);
         assert!((g.mem_percent - 15.7).abs() < 0.1);
         assert_eq!(g.power_w, Some(69.5));
         assert_eq!(g.power_limit_w, Some(300.0));
+        assert_eq!(g.power_percent, None);
         assert_eq!(g.core_clock_mhz, Some(2865));
         assert_eq!(g.fan_percent, Some(30.0));
+        assert_eq!(g.fan_rpm, None);
     }
 
     #[test]
-    fn dashes_are_missing_values() {
-        let g = parse_sample("5 - 100 200 - - - -").unwrap();
-        assert_eq!(g.temp_c, None);
+    fn a_wddm_sample_carries_percent_power_and_rpm() {
+        let g = parse_sample("12 55.5 100 200 - - 23.4 2100 - 1450").unwrap();
         assert_eq!(g.power_w, None);
-        assert_eq!(g.core_clock_mhz, None);
-        assert_eq!(g.fan_percent, None);
+        assert_eq!(g.power_percent, Some(23.4));
+        assert_eq!(g.fan_rpm, Some(1450));
         assert_eq!(g.mem_percent, 50.0);
+    }
+
+    #[test]
+    fn samples_round_trip() {
+        let s = GpuStats {
+            util_percent: 58.0,
+            temp_c: Some(61.0),
+            mem_used_bytes: 6_000_000_000,
+            mem_total_bytes: 16_000_000_000,
+            mem_percent: 37.5,
+            power_w: Some(212.4),
+            power_limit_w: Some(320.0),
+            power_percent: None,
+            core_clock_mhz: Some(2610),
+            fan_percent: Some(42.0),
+            fan_rpm: None,
+        };
+        assert_eq!(parse_sample(&format_sample(&s)), Some(s));
     }
 
     #[test]
     fn rejects_malformed_samples() {
         assert!(parse_sample("").is_none());
         assert!(parse_sample("1 2 3").is_none());
-        assert!(parse_sample("x 49 1 2 - - - -").is_none());
-        // The old 11-field format from before the unused readings were dropped.
-        assert!(parse_sample("40 49 1 2 - - - - - - -").is_none());
+        assert!(parse_sample("x 49 1 2 - - - - - -").is_none());
+        // The 8-field format of 0.1.x.
+        assert!(parse_sample("40 49 1 2 - - - -").is_none());
+    }
+
+    #[test]
+    fn parses_the_adapter_line() {
+        let i = parse_info("wddm amd AMD Radeon RX 7800 XT").unwrap();
+        assert_eq!(i.backend, "wddm");
+        assert_eq!(i.vendor, "amd");
+        assert_eq!(i.name, "AMD Radeon RX 7800 XT");
+        assert!(parse_info("nvml").is_none());
     }
 
     #[test]

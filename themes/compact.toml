@@ -1,0 +1,39 @@
+# Vitals theme: compact
+#
+# The headline numbers and their bars, nothing else, in a narrower panel.
+# Reference: docs/THEMES.md
+
+[font]
+title = 11.0
+hero  = 21.0
+body  = 11.5
+
+[metrics]
+padding       = 10
+corner_radius = 8
+section_gap   = 6
+header_height = 15
+hero_height   = 27
+row_height    = 16
+bar_height    = 6
+
+[layout]
+width = 230
+
+[[section]]
+kind = "cpu"
+show = ["headline", "bar"]
+
+[[section]]
+kind = "gpu"
+show = ["headline", "bar", "vram"]
+
+[[section]]
+kind  = "memory"
+title = "RAM"
+show  = ["headline", "bar"]
+
+[[section]]
+kind  = "storage"
+title = "DISK"
+show  = ["headline", "bar"]

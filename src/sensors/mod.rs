@@ -12,11 +12,11 @@ pub mod mem;
 pub mod net;
 pub mod pdh;
 
-use crate::config::BridgeCfg;
+use crate::config::Config;
 use bridge::{Bridge, BridgeSource};
-use cpu::{CpuReader, CpuStats};
-use disk::{DiskReader, DiskStats};
-use gpu::{GpuReader, GpuStats};
+use cpu::{CoreKind, CpuReader, CpuStats};
+use disk::{DiskReader, DiskStats, DriveInfo};
+use gpu::{GpuInfo, GpuReader, GpuSettings, GpuStats};
 use mem::MemStats;
 use net::{NetReader, NetStats};
 
@@ -25,6 +25,10 @@ pub struct Snapshot {
     pub cpu: CpuStats,
     pub mem: MemStats,
     pub gpu: Option<GpuStats>,
+    /// The adapter the GPU numbers come from.
+    pub gpu_info: Option<GpuInfo>,
+    /// CPU model, e.g. "AMD Ryzen 7 7800X3D 8-Core Processor".
+    pub cpu_name: String,
     pub disk: DiskStats,
     pub net: NetStats,
     pub bridge_source: BridgeSource,
@@ -41,6 +45,7 @@ pub struct Sensors {
     disk: DiskReader,
     net: NetReader,
     bridge: Bridge,
+    cpu_name: String,
     /// Drive health is slow to change and the IOCTL costs more than the other
     /// reads, so it is refreshed every Nth tick rather than every tick.
     disk_divider: u32,
@@ -49,13 +54,14 @@ pub struct Sensors {
 }
 
 impl Sensors {
-    pub fn new(bridge_cfg: &BridgeCfg, interval_ms: u64) -> Self {
+    pub fn new(cfg: &Config) -> Self {
         Self {
             cpu: CpuReader::new(),
-            gpu: GpuReader::new(interval_ms),
+            gpu: GpuReader::new(gpu_settings(cfg)),
             disk: DiskReader::new(),
             net: NetReader::new(),
-            bridge: Bridge::start(bridge_cfg),
+            bridge: Bridge::start(&cfg.bridge),
+            cpu_name: cpu::model_name().unwrap_or_default(),
             disk_divider: 5,
             tick: 0,
             last_disk: DiskStats::default(),
@@ -79,17 +85,95 @@ impl Sensors {
         };
         self.tick = self.tick.wrapping_add(1);
 
-        let gpu = self.gpu.read();
+        let mut gpu = self.gpu.read();
+        // Some drivers keep their temperature to themselves; HWiNFO or
+        // LibreHardwareMonitor usually have it.
+        if let Some(g) = gpu.as_mut()
+            && g.temp_c.is_none()
+        {
+            g.temp_c = b.gpu_temp_c;
+        }
         Snapshot {
             cpu,
             mem: mem::read(),
             gpu_error: if gpu.is_none() { self.gpu.status() } else { None },
             gpu,
+            gpu_info: self.gpu.info(),
+            cpu_name: self.cpu_name.clone(),
             disk,
             net: self.net.read(),
             bridge_source: b.source,
             cpu_temp_label: b.cpu_temp_label.clone(),
             board_temp_c: b.mobo_temp_c,
+        }
+    }
+}
+
+/// What the GPU helper should read, from the config file.
+pub fn gpu_settings(cfg: &Config) -> GpuSettings {
+    GpuSettings {
+        enabled: cfg.panels.gpu,
+        source: cfg.gpu.source.trim().to_ascii_lowercase(),
+        adapter: cfg.gpu.adapter.trim().to_string(),
+        interval_ms: cfg.update.interval_ms,
+    }
+}
+
+impl Snapshot {
+    /// Fixed, plausible readings for `--preview`, so a theme can be judged
+    /// without waiting for real load, and screenshots are reproducible.
+    pub fn sample() -> Self {
+        const GB: u64 = 1 << 30;
+        let threads: Vec<f32> =
+            [62.0, 18.0, 44.0, 9.0, 71.0, 25.0, 33.0, 12.0, 48.0, 6.0, 57.0, 21.0, 15.0, 39.0, 8.0, 27.0].to_vec();
+        Snapshot {
+            cpu: CpuStats {
+                total: 37.0,
+                thread_kind: vec![CoreKind::Performance; threads.len()],
+                per_thread: threads,
+                clock_mhz: 5040.0,
+                temp_c: Some(64.0),
+            },
+            mem: mem::MemStats {
+                used_bytes: 15 * GB + GB / 5,
+                total_bytes: 32 * GB,
+                percent: 47.0,
+                commit_bytes: 0,
+                commit_limit_bytes: 0,
+            },
+            gpu: Some(GpuStats {
+                util_percent: 58.0,
+                temp_c: Some(61.0),
+                mem_used_bytes: 6 * GB + GB / 10,
+                mem_total_bytes: 16 * GB,
+                mem_percent: 38.1,
+                power_w: Some(212.0),
+                power_limit_w: Some(320.0),
+                power_percent: None,
+                core_clock_mhz: Some(2610),
+                fan_percent: Some(42.0),
+                fan_rpm: None,
+            }),
+            gpu_info: Some(GpuInfo {
+                backend: "wddm".into(),
+                vendor: "amd".into(),
+                name: "AMD Radeon RX 7800 XT".into(),
+            }),
+            cpu_name: "AMD Ryzen 7 7800X3D 8-Core Processor".into(),
+            disk: DiskStats {
+                drives: vec![
+                    DriveInfo { model: "Samsung SSD 990 PRO 2TB".into(), temp_c: Some(41.0), wear_percent: Some(1) },
+                    DriveInfo { model: "WD_BLACK SN850X 2000GB".into(), temp_c: Some(38.0), wear_percent: Some(3) },
+                ],
+                read_bps: 0.0,
+                write_bps: 0.0,
+                busy_percent: 4.0,
+            },
+            net: NetStats { down_bps: 12_400_000.0, up_bps: 1_100_000.0 },
+            bridge_source: BridgeSource::Lhm,
+            cpu_temp_label: Some("Core (Tctl/Tdie)".into()),
+            board_temp_c: Some(34.0),
+            gpu_error: None,
         }
     }
 }

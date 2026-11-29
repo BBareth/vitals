@@ -183,6 +183,34 @@ fn topology(logical: usize) -> (Vec<CoreKind>, usize, bool) {
     (kinds, cores.max(1), hybrid)
 }
 
+/// The CPU's marketing name as Windows reports it, e.g.
+/// "AMD Ryzen 7 7800X3D 8-Core Processor".
+pub fn model_name() -> Option<String> {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    let sub: Vec<u16> =
+        "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0".encode_utf16().chain(std::iter::once(0)).collect();
+    let val: Vec<u16> = "ProcessorNameString".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = [0u16; 128];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            windows::core::PCWSTR(sub.as_ptr()),
+            windows::core::PCWSTR(val.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            Some(&mut size),
+        )
+    };
+    if r.is_err() {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let name = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
 fn base_mhz() -> f32 {
     read_reg_dword("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "~MHz").unwrap_or(0) as f32
 }

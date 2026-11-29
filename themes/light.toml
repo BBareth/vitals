@@ -1,0 +1,37 @@
+# Vitals theme: light
+#
+# A light panel for bright desktops. Only the colours change; everything else
+# is the default theme. Reference: docs/THEMES.md
+
+[colors]
+background = "#F7F8FA"
+border     = "#0F172A1F"
+divider    = "#0F172A14"
+text       = "#0F172A"
+heading    = "#475569"
+label      = "#64748B"
+track      = "#0F172A12"
+good       = "#16A34A"
+warn       = "#D97706"
+hot        = "#DC2626"
+
+[[section]]
+kind   = "cpu"
+accent = "#2563EB"
+
+[[section]]
+kind   = "gpu"
+accent = "#7C3AED"
+
+[[section]]
+kind   = "memory"
+accent = "#0284C7"
+
+[[section]]
+kind   = "storage"
+accent = "#D97706"
+
+[[section]]
+kind    = "network"
+accent  = "#16A34A"
+accent2 = "#2563EB"
