@@ -24,6 +24,7 @@ pub const ID_OPEN_CFG: usize = 102;
 pub const ID_CLICKTHRU: usize = 103;
 pub const ID_NEXT_MON: usize = 104;
 pub const ID_AUTOSTART: usize = 105;
+pub const ID_OPEN_THEME: usize = 106;
 pub const ID_EXIT: usize = 199;
 
 fn wz(s: &str) -> Vec<u16> {
@@ -159,6 +160,7 @@ pub fn show_menu(hwnd: HWND, x: i32, y: i32, state: &MenuState) -> Option<usize>
         let _ =
             AppendMenuW(menu, MF_STRING, ID_RELOAD, PCWSTR(wz(&format!("Reload config  ({})", state.bridge)).as_ptr()));
         let _ = AppendMenuW(menu, MF_STRING, ID_OPEN_CFG, PCWSTR(wz("Edit config file").as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING, ID_OPEN_THEME, PCWSTR(wz("Edit theme file").as_ptr()));
         let _ = AppendMenuW(
             menu,
             MF_STRING | flag(state.autostart),

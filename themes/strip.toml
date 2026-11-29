@@ -1,0 +1,40 @@
+# Vitals theme: strip
+#
+# Every section side by side in one wide, short bar, for the top or bottom
+# edge of a monitor. Pair it with anchor = "top-left" or "bottom-left" in
+# config.toml. Reference: docs/THEMES.md
+
+[font]
+hero = 22.0
+
+[metrics]
+padding       = 10
+corner_radius = 8
+hero_height   = 28
+row_height    = 17
+bar_height    = 6
+column_gap    = 22
+
+[layout]
+columns = 5
+width   = 1180
+
+[[section]]
+kind = "cpu"
+show = ["headline", "bar", "clock"]
+
+[[section]]
+kind = "gpu"
+show = ["headline", "bar", "vram"]
+
+[[section]]
+kind = "memory"
+show = ["headline", "bar", "used"]
+
+[[section]]
+kind = "storage"
+show = ["headline", "bar"]
+
+[[section]]
+kind = "network"
+show = ["down", "up"]

@@ -7,13 +7,15 @@
 //! panel that changes once a second.
 
 use std::ffi::c_void;
+use std::path::PathBuf;
+use std::time::SystemTime;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1CreateFactory,
-    ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1CreateFactory, ID2D1DCRenderTarget,
+    ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -31,11 +33,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
-use super::render::{self, Fonts, Painter};
-use super::theme::*;
+use super::render::{self, Fonts};
+use super::theme::Theme;
 use super::tray;
 use crate::config::Config;
-use crate::sensors::{Sensors, Snapshot};
+use crate::sensors::{self, Sensors, Snapshot};
 
 const TIMER_ID: usize = 1;
 const HOTKEY_ID: i32 = 0xB01D;
@@ -46,6 +48,13 @@ const WM_VITALS_TOGGLE: u32 = WM_APP + 2;
 pub struct App {
     hwnd: HWND,
     cfg: Config,
+    theme: Theme,
+    /// config.toml and the theme file, polled each tick so a save shows up
+    /// on the panel without touching the tray.
+    watch: Watch,
+    /// The last reload error, so a file left broken is logged once rather
+    /// than every second until it is fixed.
+    reload_error: Option<String>,
     sensors: Sensors,
     snap: Snapshot,
 
@@ -91,7 +100,8 @@ pub fn run() -> Result<()> {
     }
 
     let (cfg, warn) = Config::load();
-    if let Some(w) = warn {
+    let (theme, theme_warn) = Theme::load(&cfg.appearance.theme);
+    for w in [warn, theme_warn].into_iter().flatten() {
         eprintln!("vitals: {w}");
         crate::diag::log(&w);
     }
@@ -152,7 +162,12 @@ pub fn run() -> Result<()> {
 
     let dpi = monitor_dpi_for(hwnd);
     let scale = (dpi as f32 / 96.0) * cfg.window.scale;
-    let fonts = Fonts::new(&dwrite, scale)?;
+    let fonts = match Fonts::new(&dwrite, &theme, scale) {
+        Ok(f) => f,
+        // An unknown font family is not fatal; DirectWrite falls back on its
+        // own. Anything else is, but try the default theme's fonts first.
+        Err(_) => Fonts::new(&dwrite, &Theme::default(), scale)?,
+    };
 
     let hdc_mem = unsafe {
         let screen = GetDC(None);
@@ -162,13 +177,16 @@ pub fn run() -> Result<()> {
     };
 
     let icon = tray::make_icon();
-    let sensors = Sensors::new(&cfg.bridge, cfg.update.interval_ms);
+    let sensors = Sensors::new(&cfg);
     register_adapter_notifications(hwnd);
 
     let app = Box::new(App {
         hwnd,
         visible: !cfg.window.start_hidden,
+        watch: Watch::new(watched_files(&cfg)),
+        reload_error: None,
         cfg,
+        theme,
         sensors,
         snap: Snapshot::default(),
         _d2d: d2d,
@@ -236,6 +254,9 @@ impl App {
     }
 
     fn tick(&mut self) {
+        if self.watch.changed() {
+            self.reload_config();
+        }
         self.snap = self.sensors.sample();
         self.ticks += 1;
         if self.visible && !self.dragging {
@@ -323,32 +344,18 @@ temp via {} · {label}",
 
     fn paint(&mut self) {
         let s = self.scale;
-        let width_px = ((self.cfg.window.width as f32 * s).round() as i32).max(120);
-        let pad = PAD * s;
+        let width_px = render::panel_width(&self.theme, &self.cfg, s);
+        let brush = match self.brush.clone() {
+            Some(b) => b,
+            None => match self.make_brush() {
+                Some(b) => b,
+                None => return,
+            },
+        };
 
         // Measure pass: no drawing, just cursor advance, to learn the height.
-        let height_px = {
-            let brush = match self.brush.as_ref() {
-                Some(b) => b.clone(),
-                None => match self.make_brush() {
-                    Some(b) => b,
-                    None => return,
-                },
-            };
-            let rt_base: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget = &self.rt;
-            let mut p = Painter {
-                rt: rt_base,
-                brush: &brush,
-                fonts: &self.fonts,
-                dry: true,
-                s,
-                y: 0.0,
-                left: pad,
-                width: width_px as f32 - pad * 2.0,
-            };
-            render::layout(&mut p, &self.snap, &self.cfg).ceil() as i32
-        };
-        let height_px = height_px.max(60);
+        let rt_base: &ID2D1RenderTarget = &self.rt;
+        let height_px = render::measure(rt_base, &brush, &self.fonts, &self.theme, &self.snap, &self.cfg, s, width_px);
 
         if !self.ensure_surface(width_px, height_px) {
             return;
@@ -359,62 +366,20 @@ temp via {} · {label}",
             return;
         }
 
-        // Brushes belong to the render target, so they are created after the
-        // first successful BindDC and reused from then on.
-        let brush = match self.brush.as_ref() {
-            Some(b) => b.clone(),
-            None => match self.make_brush() {
-                Some(b) => b,
-                None => return,
-            },
-        };
-
         unsafe {
             self.rt.BeginDraw();
-            self.rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-            render::set_quality(&self.rt);
-
-            let rt_base: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget = &self.rt;
-            let corner = CORNER * s;
-            let body = D2D1_ROUNDED_RECT {
-                rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: width_px as f32,
-                    bottom: height_px as f32,
-                },
-                radiusX: corner,
-                radiusY: corner,
-            };
-            brush.SetColor(&BG.d2d());
-            rt_base.FillRoundedRectangle(&body, &brush);
-
-            let inset = 0.5;
-            let outline = D2D1_ROUNDED_RECT {
-                rect: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
-                    left: inset,
-                    top: inset,
-                    right: width_px as f32 - inset,
-                    bottom: height_px as f32 - inset,
-                },
-                radiusX: corner,
-                radiusY: corner,
-            };
-            brush.SetColor(&BORDER.d2d());
-            rt_base.DrawRoundedRectangle(&outline, &brush, 1.0, None);
-
-            let mut p = Painter {
-                rt: rt_base,
-                brush: &brush,
-                fonts: &self.fonts,
-                dry: false,
+            let rt_base: &ID2D1RenderTarget = &self.rt;
+            render::paint_panel(
+                rt_base,
+                &brush,
+                &self.fonts,
+                &self.theme,
+                &self.snap,
+                &self.cfg,
                 s,
-                y: 0.0,
-                left: pad,
-                width: width_px as f32 - pad * 2.0,
-            };
-            render::layout(&mut p, &self.snap, &self.cfg);
-
+                width_px,
+                height_px,
+            );
             let _ = self.rt.EndDraw(None, None);
         }
 
@@ -503,6 +468,12 @@ temp via {} · {label}",
     }
 
     fn set_click_through(&mut self, on: bool) {
+        self.apply_click_through(on);
+        crate::config::patch_scalar("click_through", if on { "true" } else { "false" });
+        self.watch.sync();
+    }
+
+    fn apply_click_through(&mut self, on: bool) {
         self.cfg.window.click_through = on;
         unsafe {
             let mut ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
@@ -513,7 +484,6 @@ temp via {} · {label}",
             }
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex as isize);
         }
-        crate::config::patch_scalar("click_through", if on { "true" } else { "false" });
     }
 
     fn next_monitor(&mut self) {
@@ -521,6 +491,7 @@ temp via {} · {label}",
         self.cfg.window.monitor = self.cfg.window.monitor % n + 1;
         self.manual_pos = None;
         crate::config::patch_scalar("monitor", &self.cfg.window.monitor.to_string());
+        self.watch.sync();
         self.refresh_scale();
         self.paint();
     }
@@ -532,27 +503,50 @@ temp via {} · {label}",
         }
         let idx = (self.cfg.window.monitor.max(1) as usize - 1).min(monitors.len() - 1);
         let dpi = monitors[idx].dpi;
-        if dpi != self.dpi {
+        let scale = (dpi as f32 / 96.0) * self.cfg.window.scale;
+        if dpi != self.dpi || scale != self.scale {
             self.dpi = dpi;
-            self.scale = (dpi as f32 / 96.0) * self.cfg.window.scale;
-            // Font sizes are baked into the text formats, so they have to be
-            // rebuilt whenever the effective scale changes.
-            if let Ok(f) = Fonts::new(&self.dwrite, self.scale) {
-                self.fonts = f;
-            }
+            self.scale = scale;
+            self.rebuild_fonts();
         }
     }
 
-    fn reload_config(&mut self) {
-        let (cfg, warn) = Config::load();
-        if let Some(w) = warn {
-            crate::diag::log(&w);
+    /// Font sizes are baked into the text formats, so they have to be rebuilt
+    /// whenever the effective scale or the theme's fonts change.
+    fn rebuild_fonts(&mut self) {
+        if let Ok(f) = Fonts::new(&self.dwrite, &self.theme, self.scale) {
+            self.fonts = f;
         }
+    }
+
+    /// Re-reads config.toml and the theme. A file that does not parse (often
+    /// one caught half-saved) leaves the current settings in place, and the
+    /// watch keeps trying until it parses or changes again.
+    fn reload_config(&mut self) {
+        let cfg = match Config::try_load() {
+            Ok(c) => c,
+            Err(e) => return self.reload_failed(e),
+        };
+        let theme = match Theme::file_for(&cfg.appearance.theme) {
+            Some(path) if !path.exists() => Theme::load(&cfg.appearance.theme).0,
+            Some(path) => match Theme::try_load_file(&path) {
+                Ok(t) => t,
+                Err(e) => return self.reload_failed(e),
+            },
+            None => Theme::load(&cfg.appearance.theme).0,
+        };
+        if self.reload_error.take().is_some() {
+            crate::diag::log("config and theme load again");
+        }
+
         let hotkey_changed = cfg.hotkey.toggle != self.cfg.hotkey.toggle;
         let interval_changed = cfg.update.interval_ms != self.cfg.update.interval_ms;
         let click = cfg.window.click_through;
+        let fonts_changed = theme.font != self.theme.font;
         self.cfg = cfg;
+        self.theme = theme;
         self.manual_pos = None;
+        self.watch = Watch::new(watched_files(&self.cfg));
 
         if hotkey_changed {
             unsafe {
@@ -561,15 +555,29 @@ temp via {} · {label}",
             self.hotkey_ok = self.register_hotkey();
         }
         if interval_changed {
-            self.sensors.gpu.set_interval(self.cfg.update.interval_ms);
             unsafe {
                 SetTimer(Some(self.hwnd), TIMER_ID, self.cfg.update.interval_ms.max(200) as u32, None);
             }
         }
-        self.set_click_through(click);
+        self.sensors.gpu.configure(sensors::gpu_settings(&self.cfg));
+        self.apply_click_through(click);
+        if fonts_changed {
+            self.rebuild_fonts();
+        }
         self.refresh_scale();
         self.surface = (0, 0); // force the DIB to be rebuilt at the new size
-        self.paint();
+        if self.visible {
+            self.paint();
+        }
+    }
+
+    fn reload_failed(&mut self, e: String) {
+        if self.reload_error.as_deref() != Some(e.as_str()) {
+            crate::diag::log(&format!("{e}; keeping the current settings"));
+            self.reload_error = Some(e);
+        }
+        // Retry on the next tick: the file may simply not be fully written yet.
+        self.watch.invalidate();
     }
 
     fn save_dragged_position(&mut self) {
@@ -601,6 +609,7 @@ temp via {} · {label}",
         self.cfg.window.margin_y = (my as f32 * inv).round() as i32;
         crate::config::patch_scalar("margin_x", &self.cfg.window.margin_x.to_string());
         crate::config::patch_scalar("margin_y", &self.cfg.window.margin_y.to_string());
+        self.watch.sync();
         self.manual_pos = None;
     }
 }
@@ -613,6 +622,57 @@ impl Drop for App {
                 let _ = DeleteObject(HGDIOBJ(b.0));
             }
             let _ = DeleteDC(self.hdc_mem);
+        }
+    }
+}
+
+/// Files whose modification time is checked every tick.
+struct Watch {
+    files: Vec<(PathBuf, Option<SystemTime>)>,
+}
+
+fn mtime(p: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+fn watched_files(cfg: &Config) -> Vec<PathBuf> {
+    let mut v = vec![crate::config::config_path()];
+    v.extend(Theme::file_for(&cfg.appearance.theme));
+    v
+}
+
+impl Watch {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        let mut w = Self { files: paths.into_iter().map(|p| (p, None)).collect() };
+        w.sync();
+        w
+    }
+
+    /// True once per change. Two metadata calls a second cost nothing next to
+    /// the sensor reads around them.
+    fn changed(&mut self) -> bool {
+        let mut changed = false;
+        for (p, seen) in &mut self.files {
+            let now = mtime(p);
+            if now != *seen {
+                *seen = now;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Accepts the files as they are now, after Vitals itself wrote one.
+    fn sync(&mut self) {
+        for (p, seen) in &mut self.files {
+            *seen = mtime(p);
+        }
+    }
+
+    /// Makes the next `changed` report a change.
+    fn invalidate(&mut self) {
+        for (_, seen) in &mut self.files {
+            *seen = None;
         }
     }
 }
@@ -838,6 +898,20 @@ fn register_adapter_notifications(hwnd: HWND) {
     }
 }
 
+fn open_file(path: &std::path::Path) {
+    let p: Vec<u16> = path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(p.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
 fn handle_command(app: &mut App, id: usize) {
     match id {
         tray::ID_TOGGLE => {
@@ -850,20 +924,13 @@ fn handle_command(app: &mut App, id: usize) {
         }
         tray::ID_NEXT_MON => app.next_monitor(),
         tray::ID_RELOAD => app.reload_config(),
-        tray::ID_OPEN_CFG => {
-            let path = crate::config::config_path();
-            let p: Vec<u16> = path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
-            unsafe {
-                windows::Win32::UI::Shell::ShellExecuteW(
-                    None,
-                    w!("open"),
-                    PCWSTR(p.as_ptr()),
-                    PCWSTR::null(),
-                    PCWSTR::null(),
-                    SW_SHOWNORMAL,
-                );
-            }
-        }
+        tray::ID_OPEN_CFG => open_file(&crate::config::config_path()),
+        tray::ID_OPEN_THEME => match Theme::file_for(&app.cfg.appearance.theme) {
+            Some(p) => open_file(&p),
+            // A built-in theme has no file of its own; config.toml is where
+            // it is chosen, and where a file can be named instead.
+            None => open_file(&crate::config::config_path()),
+        },
         tray::ID_AUTOSTART => {
             let on = !tray::autostart_enabled();
             tray::set_autostart(on);

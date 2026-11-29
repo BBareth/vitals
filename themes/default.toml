@@ -1,0 +1,103 @@
+# Vitals theme
+#
+# This file is the panel's stylesheet. Save it and the panel redraws at once.
+# Every key is optional: delete a line and it falls back to the default shown
+# here. A mistake (a typo in a key, a colour that does not parse) is reported
+# in vitals.log and the panel keeps the last theme that worked.
+#
+# Full reference, every row each section can show, and example themes:
+#   https://github.com/BBareth/vitals/blob/main/docs/THEMES.md
+#
+# Colours are CSS hex: #RGB, #RRGGBB, or #RRGGBBAA with alpha last.
+# Sizes are logical pixels; Windows display scaling is applied on top.
+
+[font]
+family       = "Segoe UI"   # any installed font, e.g. "Cascadia Mono", "Inter"
+title        = 12.0         # section titles
+hero         = 26.0         # the big numbers
+body         = 12.5         # detail rows
+small        = 11.0         # captions under the core bars
+title_weight = 600          # 100 thin .. 400 regular .. 600 semibold .. 900 black
+hero_weight  = 400
+body_weight  = 400
+
+[colors]
+background = "#10131A"
+border     = "#FFFFFF1A"    # outline around the panel
+divider    = "#FFFFFF0F"    # hairlines between sections
+text       = "#E9ECF4"      # values in detail rows
+heading    = "#8A92A6"      # section titles
+label      = "#6B7488"      # row labels and captions
+track      = "#FFFFFF14"    # the empty part of every bar
+good       = "#4ADE80"      # load and temperature scale ...
+warn       = "#FBBF24"
+hot        = "#F87171"
+
+[metrics]
+padding         = 12        # space inside the panel's edge
+corner_radius   = 10
+border_width    = 1         # 0 for no outline
+section_gap     = 8         # space above and below each divider
+header_height   = 17
+hero_height     = 33        # row with the big numbers
+row_height      = 18        # detail rows
+bar_height      = 8
+thin_bar_height = 4         # the VRAM bar
+core_bar_height = 20        # per-thread bars
+column_gap      = 16        # between columns when layout.columns > 1
+accent_width    = 3         # coloured tab before each title; 0 hides it
+
+[thresholds]
+# [calm below, warning at, hot at]: colours blend between the three points.
+load       = [55, 80, 100]  # percent
+temp       = [60, 80, 95]   # CPU and GPU, Celsius
+drive_temp = [50, 65, 80]   # NVMe drives, Celsius
+
+[layout]
+columns  = 1                # sections are dealt into this many columns
+# width  = 300              # panel width; unset uses `width` from config.toml
+dividers = true
+
+# Sections, top to bottom. Reorder the blocks to reorder the panel, delete one
+# to drop it, and edit `show` to pick its rows and their order. Rows that have
+# nothing to show (no temperature sensor, a single drive) take no space.
+#
+#   cpu      name headline bar cores clock temp_hint board gap
+#   gpu      name headline bar vram vram_bar clock power fan gap
+#   memory   headline bar used gap
+#   storage  headline bar drives gap
+#   network  down up gap
+#
+# [panels] in config.toml still switches whole sections on and off, and
+# `cores` only draws while panels.cpu_cores is true.
+
+[[section]]
+kind   = "cpu"
+title  = "CPU"
+accent = "#60A5FA"
+show   = ["headline", "bar", "cores", "clock", "temp_hint", "board"]
+
+[[section]]
+kind   = "gpu"
+title  = "GPU"
+accent = "#A78BFA"
+show   = ["headline", "bar", "vram", "vram_bar", "clock", "power", "fan"]
+
+[[section]]
+kind   = "memory"
+title  = "MEMORY"
+accent = "#38BDF8"
+show   = ["headline", "bar"]
+
+[[section]]
+kind   = "storage"
+title  = "STORAGE"
+accent = "#FBBF24"
+show   = ["headline", "bar", "drives"]
+
+[[section]]
+kind    = "network"
+title   = "NETWORK"
+accent  = "#4ADE80"         # download
+accent2 = "#60A5FA"         # upload
+show    = ["down", "up"]
