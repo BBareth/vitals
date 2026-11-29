@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-29
+
+Any GPU, and a theme file for the look and layout.
+
+### Added
+
+- AMD, Intel and any other GPU with a current driver. The GPU helper lists the
+  hardware GPUs through DXGI and reads the one with the most VRAM, or the one
+  `[gpu] adapter` names, through WDDM: the statistics Windows keeps for every
+  GPU and Task Manager shows. That gives load, VRAM, and where the driver
+  reports them, temperature, clock, power as a share of the limit and fan RPM.
+  NVIDIA cards are still read through NVML, for watts against the board limit.
+  `[gpu] source` picks `auto`, `nvml`, `wddm` or `none`.
+- `%APPDATA%\Vitals\theme.toml`: colours, fonts, sizes, colour thresholds,
+  columns, and the order and rows of every section. Every key is optional.
+  Built-in themes `default`, `light`, `compact` and `strip`, picked with
+  `[appearance] theme`. Reference in [docs/THEMES.md](./docs/THEMES.md).
+- `vitals.exe --preview out.png` renders the panel to a PNG with sample
+  readings, for checking a theme without the overlay.
+- Optional `name` rows for the CPU and GPU model, and a `used` row for memory.
+- GPU temperature from HWiNFO or LibreHardwareMonitor when the GPU driver does
+  not report one.
+- **Edit theme file** in the tray menu.
+
+### Changed
+
+- `config.toml` and the theme reload as soon as they are saved. A file caught
+  half-written, or with a mistake in it, leaves the last good settings in
+  place and is logged once.
+- No GPU helper runs while the GPU section is switched off.
+- The GPU section's status row reads `gpu restarting` rather than
+  `nvidia restarting`.
+
+### Fixed
+
+- A drive model name with non-ASCII characters near the cut-off could panic
+  while being shortened.
+
 ## [0.1.0] - 2026-11-07
 
 First public release. `vitals.exe` is a single unsigned x64 binary: download
@@ -37,5 +75,6 @@ always up.
   on purpose. The GPU section reads `nvidia restarting` for a moment instead of
   the whole panel disappearing.
 
-[Unreleased]: https://github.com/BBareth/vitals/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/BBareth/vitals/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/BBareth/vitals/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/BBareth/vitals/releases/tag/v0.1.0
