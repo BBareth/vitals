@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   like the rest of the config, instead of only at startup. The old bridge
   worker is stopped and its last reading cleared, so the panel never keeps
   showing a reading from the previous source.
+- Dragging the panel onto another monitor saves that monitor as
+  `[window] monitor`, switches to its DPI and recomputes the margins for the
+  new scale, so the panel stays where it was dropped after the repaint and
+  after a restart. A DPI change while dragging no longer snaps the panel back
+  to the old monitor.
+- `anchor = "center"` now treats `margin_x` and `margin_y` as an offset from
+  the monitor centre, so a centred panel that has been dragged stays put
+  instead of snapping back to the middle.
 
 ## [0.2.0] - 2026-11-29
 

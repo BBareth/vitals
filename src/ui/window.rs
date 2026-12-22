@@ -437,18 +437,14 @@ temp via {} · {label}",
             return (0, 0);
         }
         let idx = (self.cfg.window.monitor.max(1) as usize - 1).min(monitors.len() - 1);
-        let m = monitors[idx].rect;
-        let mx = (self.cfg.window.margin_x as f32 * self.scale) as i32;
-        let my = (self.cfg.window.margin_y as f32 * self.scale) as i32;
-
-        let (x, y) = match self.cfg.window.anchor.as_str() {
-            "top-left" => (m.left + mx, m.top + my),
-            "bottom-left" => (m.left + mx, m.bottom - h - my),
-            "bottom-right" => (m.right - w - mx, m.bottom - h - my),
-            "center" => (m.left + (m.right - m.left - w) / 2, m.top + (m.bottom - m.top - h) / 2),
-            _ => (m.right - w - mx, m.top + my), // top-right
-        };
-        (x, y)
+        anchor_to_position(
+            &self.cfg.window.anchor,
+            monitors[idx].rect,
+            w,
+            h,
+            (self.cfg.window.margin_x, self.cfg.window.margin_y),
+            self.scale,
+        )
     }
 
     fn set_visible(&mut self, on: bool) {
@@ -502,7 +498,11 @@ temp via {} · {label}",
             return;
         }
         let idx = (self.cfg.window.monitor.max(1) as usize - 1).min(monitors.len() - 1);
-        let dpi = monitors[idx].dpi;
+        self.apply_dpi(monitors[idx].dpi);
+    }
+
+    fn apply_dpi(&mut self, dpi: u32) {
+        let dpi = dpi.max(48);
         let scale = (dpi as f32 / 96.0) * self.cfg.window.scale;
         if dpi != self.dpi || scale != self.scale {
             self.dpi = dpi;
@@ -585,32 +585,51 @@ temp via {} · {label}",
         if unsafe { GetWindowRect(self.hwnd, &mut r) }.is_err() {
             return;
         }
-        self.manual_pos = Some((r.left, r.top));
+        let dropped = (r.left, r.top);
+        self.manual_pos = Some(dropped);
 
-        // Convert the dropped position back into margins from the configured
-        // anchor so the config stays human-readable.
         let monitors = enumerate_monitors();
         if monitors.is_empty() {
+            self.manual_pos = None;
             return;
         }
-        let idx = (self.cfg.window.monitor.max(1) as usize - 1).min(monitors.len() - 1);
-        let m = monitors[idx].rect;
-        let w = r.right - r.left;
-        let h = r.bottom - r.top;
-        let (mx, my) = match self.cfg.window.anchor.as_str() {
-            "top-left" => (r.left - m.left, r.top - m.top),
-            "bottom-left" => (r.left - m.left, m.bottom - r.top - h),
-            "bottom-right" => (m.right - r.left - w, m.bottom - r.top - h),
-            "center" => (0, 0),
-            _ => (m.right - r.left - w, r.top - m.top),
-        };
-        let inv = 1.0 / self.scale.max(0.1);
-        self.cfg.window.margin_x = (mx as f32 * inv).round() as i32;
-        self.cfg.window.margin_y = (my as f32 * inv).round() as i32;
-        crate::config::patch_scalar("margin_x", &self.cfg.window.margin_x.to_string());
-        crate::config::patch_scalar("margin_y", &self.cfg.window.margin_y.to_string());
+        let idx = monitor_index_for_window(r, &monitors);
+        let m = monitors[idx];
+        let monitor = idx as u32 + 1;
+        if self.cfg.window.monitor != monitor {
+            self.cfg.window.monitor = monitor;
+            crate::config::patch_scalar("monitor", &monitor.to_string());
+        }
+        self.apply_dpi(m.dpi);
+        self.surface = (0, 0); // repaint at the new scale's pixel size
+
+        // Measure at the new scale first: anchors on the right/bottom (and
+        // the centre) subtract the panel's pixel size, so using the dragged
+        // window's old size would let the panel drift on the next repaint.
+        let (w, h) = self.panel_size((r.right - r.left, r.bottom - r.top));
+        let (mx, my) = position_to_margins(&self.cfg.window.anchor, m.rect, w, h, dropped.0, dropped.1, self.scale);
+        self.cfg.window.margin_x = mx;
+        self.cfg.window.margin_y = my;
+        crate::config::patch_scalar("margin_x", &mx.to_string());
+        crate::config::patch_scalar("margin_y", &my.to_string());
         self.watch.sync();
         self.manual_pos = None;
+        self.paint();
+    }
+
+    fn panel_size(&mut self, fallback: (i32, i32)) -> (i32, i32) {
+        let s = self.scale;
+        let width_px = render::panel_width(&self.theme, &self.cfg, s);
+        let brush = match self.brush.clone() {
+            Some(b) => b,
+            None => match self.make_brush() {
+                Some(b) => b,
+                None => return fallback,
+            },
+        };
+        let rt_base: &ID2D1RenderTarget = &self.rt;
+        let height_px = render::measure(rt_base, &brush, &self.fonts, &self.theme, &self.snap, &self.cfg, s, width_px);
+        (width_px, height_px)
     }
 }
 
@@ -675,6 +694,87 @@ impl Watch {
             *seen = None;
         }
     }
+}
+
+/// Picks the monitor a dragged panel ended up on: the one it overlaps most,
+/// or the nearest one if it was dropped past every edge.
+fn monitor_index_for_window(window: RECT, monitors: &[MonitorEntry]) -> usize {
+    if monitors.is_empty() {
+        return 0;
+    }
+    let mut best = 0usize;
+    let mut best_area = 0i64;
+    for (i, m) in monitors.iter().enumerate() {
+        let overlap_w = (window.right.min(m.rect.right) - window.left.max(m.rect.left)).max(0) as i64;
+        let overlap_h = (window.bottom.min(m.rect.bottom) - window.top.max(m.rect.top)).max(0) as i64;
+        let area = overlap_w * overlap_h;
+        if area > best_area {
+            best_area = area;
+            best = i;
+        }
+    }
+    if best_area > 0 {
+        return best;
+    }
+    let cx = (window.left as i64 + window.right as i64) / 2;
+    let cy = (window.top as i64 + window.bottom as i64) / 2;
+    monitors
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, m)| {
+            let mx = (m.rect.left as i64 + m.rect.right as i64) / 2;
+            let my = (m.rect.top as i64 + m.rect.bottom as i64) / 2;
+            let dx = cx - mx;
+            let dy = cy - my;
+            dx * dx + dy * dy
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+/// Converts an unscaled margin in logical pixels to physical pixels.
+fn scaled_margin(margin: i32, scale: f32) -> i32 {
+    (margin as f32 * scale).round() as i32
+}
+
+/// Top-left corner of a panel on `monitor` for `anchor`, where margins are
+/// logical pixels scaled by `scale`. For `center`, margins are an offset from
+/// the monitor centre.
+fn anchor_to_position(
+    anchor: &str,
+    monitor: RECT,
+    width: i32,
+    height: i32,
+    (margin_x, margin_y): (i32, i32),
+    scale: f32,
+) -> (i32, i32) {
+    let mx = scaled_margin(margin_x, scale);
+    let my = scaled_margin(margin_y, scale);
+    let center_x = monitor.left + (monitor.right - monitor.left - width) / 2;
+    let center_y = monitor.top + (monitor.bottom - monitor.top - height) / 2;
+    match anchor {
+        "top-left" => (monitor.left + mx, monitor.top + my),
+        "bottom-left" => (monitor.left + mx, monitor.bottom - height - my),
+        "bottom-right" => (monitor.right - width - mx, monitor.bottom - height - my),
+        "center" => (center_x + mx, center_y + my),
+        _ => (monitor.right - width - mx, monitor.top + my), // top-right
+    }
+}
+
+/// Inverse of `anchor_to_position`: the logical margins that put the panel's
+/// top-left corner at `(x, y)` on `monitor`.
+fn position_to_margins(anchor: &str, monitor: RECT, width: i32, height: i32, x: i32, y: i32, scale: f32) -> (i32, i32) {
+    let center_x = monitor.left + (monitor.right - monitor.left - width) / 2;
+    let center_y = monitor.top + (monitor.bottom - monitor.top - height) / 2;
+    let (mx, my) = match anchor {
+        "top-left" => (x - monitor.left, y - monitor.top),
+        "bottom-left" => (x - monitor.left, monitor.bottom - height - y),
+        "bottom-right" => (monitor.right - width - x, monitor.bottom - height - y),
+        "center" => (x - center_x, y - center_y),
+        _ => (monitor.right - width - x, y - monitor.top),
+    };
+    let inv = 1.0 / scale.max(0.1);
+    ((mx as f32 * inv).round() as i32, (my as f32 * inv).round() as i32)
 }
 
 #[derive(Clone, Copy)]
@@ -851,8 +951,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(1)
         }
-        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+        WM_DISPLAYCHANGE => {
             app.refresh_scale();
+            app.surface = (0, 0);
+            app.paint();
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            if app.dragging {
+                // While the user drags across monitors, follow the DPI of the
+                // monitor under the pointer and keep the panel where it is
+                // instead of snapping back to the configured monitor's anchor.
+                let dpi = (wp.0 & 0xFFFF) as u32;
+                let mut r = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() {
+                    app.manual_pos = Some((r.left, r.top));
+                }
+                if dpi >= 48 {
+                    app.apply_dpi(dpi);
+                } else {
+                    app.refresh_scale();
+                }
+            } else {
+                app.refresh_scale();
+            }
             app.surface = (0, 0);
             app.paint();
             LRESULT(0)
@@ -939,5 +1061,105 @@ fn handle_command(app: &mut App, id: usize) {
             let _ = DestroyWindow(app.hwnd);
         },
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ANCHORS: [&str; 5] = ["top-left", "top-right", "bottom-left", "bottom-right", "center"];
+    const SCALES: [f32; 9] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
+    const MONITORS: [RECT; 4] = [
+        RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+        RECT { left: -1920, top: 0, right: 0, bottom: 1080 },
+        RECT { left: -2560, top: -1440, right: -1280, bottom: -720 },
+        RECT { left: 1920, top: -200, right: 3840, bottom: 880 },
+    ];
+
+    #[test]
+    fn anchor_and_margin_math_round_trips_for_all_anchors_scales_and_monitor_origins() {
+        let (w, h) = (300, 420);
+        let margins = (37, -18);
+        for anchor in ANCHORS {
+            for scale in SCALES {
+                for monitor in MONITORS {
+                    let pos = anchor_to_position(anchor, monitor, w, h, margins, scale);
+                    let back = position_to_margins(anchor, monitor, w, h, pos.0, pos.1, scale);
+                    if scale >= 1.0 {
+                        assert_eq!(back, margins, "{anchor} at {scale} on {monitor:?}");
+                    } else {
+                        // Below 100%, one physical pixel is more than one
+                        // logical pixel, so a logical margin can round by 1.
+                        assert!(
+                            (back.0 - margins.0).abs() <= 1 && (back.1 - margins.1).abs() <= 1,
+                            "{anchor} at {scale} on {monitor:?}: {margins:?} -> {back:?}"
+                        );
+                    }
+                    let again = anchor_to_position(anchor, monitor, w, h, back, scale);
+                    if scale <= 1.0 {
+                        assert_eq!(again, pos, "{anchor} at {scale} on {monitor:?}");
+                    } else {
+                        assert!(
+                            (again.0 - pos.0).abs() <= 1 && (again.1 - pos.1).abs() <= 1,
+                            "{anchor} at {scale} on {monitor:?}: {pos:?} -> {again:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dropped_pixel_positions_round_trip_through_saved_margins() {
+        let (w, h) = (300, 420);
+        let positions = [(123, 456), (-1700, 80), (-2500, -1300), (2100, -150), (-1, -1)];
+        for anchor in ANCHORS {
+            for scale in SCALES {
+                for monitor in MONITORS {
+                    for (x, y) in positions {
+                        let margins = position_to_margins(anchor, monitor, w, h, x, y, scale);
+                        let again = anchor_to_position(anchor, monitor, w, h, margins, scale);
+                        if scale <= 1.0 {
+                            assert_eq!(again, (x, y), "{anchor} at {scale} on {monitor:?}");
+                        } else {
+                            assert!(
+                                (again.0 - x).abs() <= 1 && (again.1 - y).abs() <= 1,
+                                "{anchor} at {scale} on {monitor:?}: ({x},{y}) -> {again:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn center_margins_are_an_offset_from_the_monitor_centre() {
+        let m = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let (x, y) = anchor_to_position("center", m, 300, 200, (10, -20), 2.0);
+        assert_eq!((x, y), (-1090, 400));
+    }
+
+    #[test]
+    fn dropped_window_picks_the_monitor_it_is_on() {
+        let monitors = [
+            MonitorEntry { rect: RECT { left: 0, top: 0, right: 1920, bottom: 1080 }, primary: true, dpi: 96 },
+            MonitorEntry { rect: RECT { left: -1920, top: 0, right: 0, bottom: 1080 }, primary: false, dpi: 144 },
+            MonitorEntry {
+                rect: RECT { left: -2560, top: -1440, right: -1280, bottom: -720 },
+                primary: false,
+                dpi: 120,
+            },
+        ];
+        let r = |left, top, w, h| RECT { left, top, right: left + w, bottom: top + h };
+        assert_eq!(monitor_index_for_window(r(100, 100, 300, 400), &monitors), 0);
+        assert_eq!(monitor_index_for_window(r(-1800, 50, 300, 400), &monitors), 1);
+        assert_eq!(monitor_index_for_window(r(-2200, -1000, 300, 400), &monitors), 2);
+        // Straddling: the monitor with the larger overlap wins.
+        assert_eq!(monitor_index_for_window(r(-250, 100, 300, 400), &monitors), 1);
+        assert_eq!(monitor_index_for_window(r(-50, 100, 300, 400), &monitors), 0);
+        // Dropped past every edge: nearest monitor by centre.
+        assert_eq!(monitor_index_for_window(r(5000, 100, 300, 400), &monitors), 0);
     }
 }

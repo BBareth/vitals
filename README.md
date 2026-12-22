@@ -172,7 +172,7 @@ and save; the panel picks the change up within a second.
 [window]
 monitor       = 2            # 1 = primary display, 2 = second, ...
 anchor        = "top-right"  # top-left | top-right | bottom-left | bottom-right | center
-margin_x      = 24
+margin_x      = 24           # inset from the edge; for center, offset from the middle
 margin_y      = 24
 width         = 300          # logical pixels; scaled by the monitor's DPI
 opacity       = 1.0          # lower for a translucent panel
