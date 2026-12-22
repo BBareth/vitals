@@ -76,7 +76,7 @@ pub struct AppearanceCfg {
     pub theme: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BridgeCfg {
     /// auto | none | hwinfo | lhm  -- optional source for CPU package temperature.

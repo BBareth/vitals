@@ -37,7 +37,7 @@ use super::render::{self, Fonts};
 use super::theme::Theme;
 use super::tray;
 use crate::config::Config;
-use crate::sensors::{self, Sensors, Snapshot};
+use crate::sensors::{Sensors, Snapshot};
 
 const TIMER_ID: usize = 1;
 const HOTKEY_ID: i32 = 0xB01D;
@@ -559,7 +559,7 @@ temp via {} · {label}",
                 SetTimer(Some(self.hwnd), TIMER_ID, self.cfg.update.interval_ms.max(200) as u32, None);
             }
         }
-        self.sensors.gpu.configure(sensors::gpu_settings(&self.cfg));
+        self.sensors.configure(&self.cfg);
         self.apply_click_through(click);
         if fonts_changed {
             self.rebuild_fonts();

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `[bridge] source` and `lhm_url` now take effect when `config.toml` is saved,
+  like the rest of the config, instead of only at startup. The old bridge
+  worker is stopped and its last reading cleared, so the panel never keeps
+  showing a reading from the previous source.
+
 ## [0.2.0] - 2026-11-29
 
 Any GPU, and a theme file for the look and layout.
