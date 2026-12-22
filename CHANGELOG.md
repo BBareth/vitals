@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-22
+
 ### Fixed
 
 - `[bridge] source` and `lhm_url` now take effect when `config.toml` is saved,
@@ -94,6 +96,7 @@ always up.
   on purpose. The GPU section reads `nvidia restarting` for a moment instead of
   the whole panel disappearing.
 
-[Unreleased]: https://github.com/BBareth/vitals/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/BBareth/vitals/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/BBareth/vitals/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/BBareth/vitals/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/BBareth/vitals/releases/tag/v0.1.0
