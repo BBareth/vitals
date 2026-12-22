@@ -136,7 +136,8 @@ fn render_png(o: &Opts) -> Result<(u32, u32), String> {
     }
     let theme = load_theme(o.theme.as_deref().unwrap_or(&cfg.appearance.theme))?;
     let snap = Snapshot::sample();
-    let s = o.scale * cfg.window.scale.clamp(0.25, 8.0);
+    // Config::load clamps [window] scale to the same range --scale accepts.
+    let s = o.scale * cfg.window.scale;
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);

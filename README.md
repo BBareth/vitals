@@ -178,7 +178,7 @@ width         = 300          # logical pixels; scaled by the monitor's DPI
 opacity       = 1.0          # lower for a translucent panel
 click_through = true         # false lets you drag the panel with the mouse
 start_hidden  = false
-scale         = 1.0          # extra size multiplier on top of DPI scaling
+scale         = 1.0          # extra size multiplier on top of DPI scaling (0.25 to 8)
 
 [hotkey]
 toggle = "Win+Alt+O"
