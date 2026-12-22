@@ -18,9 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   new scale, so the panel stays where it was dropped after the repaint and
   after a restart. A DPI change while dragging no longer snaps the panel back
   to the old monitor.
-- `anchor = "center"` now treats `margin_x` and `margin_y` as an offset from
-  the monitor centre, so a centred panel that has been dragged stays put
-  instead of snapping back to the middle.
+- A panel anchored to the centre no longer snaps back to the middle when it is
+  dragged. Dragging it switches `anchor` to `top-left` with matching margins.
 - Out-of-range values in `config.toml` are clamped when it is read: `scale`
   to 0.25–8 (and NaN to 1), NaN `opacity` to 1, `width` to at most 4000, and
   `interval_ms` to at most `u32::MAX`. A `scale = 0`, negative or NaN no

@@ -154,14 +154,14 @@ impl Config {
     pub fn load() -> (Self, Option<String>) {
         let path = config_path();
         if !path.exists() {
-            let cfg = Config::default().sanitized();
+            let cfg = Config::default();
             let _ = std::fs::create_dir_all(config_dir());
             let _ = std::fs::write(&path, DEFAULT_TOML);
             return (cfg, None);
         }
         match Self::try_load() {
             Ok(cfg) => (cfg, None),
-            Err(e) => (Config::default().sanitized(), Some(format!("{e}; using defaults"))),
+            Err(e) => (Config::default(), Some(format!("{e}; using defaults"))),
         }
     }
 
@@ -249,7 +249,7 @@ pub const DEFAULT_TOML: &str = r#"# Vitals - configuration
 [window]
 monitor       = 2            # 1 = primary display, 2 = second, ...
 anchor        = "top-right"  # top-left | top-right | bottom-left | bottom-right | center
-margin_x      = 24           # inset from the edge; for center, offset from the middle
+margin_x      = 24           # inset from the edge; ignored by center
 margin_y      = 24
 width         = 300          # logical pixels; scaled by the monitor's DPI
 opacity       = 1.0          # lower for a translucent panel; text bleeds through below ~0.95

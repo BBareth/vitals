@@ -7,10 +7,9 @@
 //! Both are polled on a background thread so a stalled reader never blocks a
 //! frame.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::thread;
+use std::time::Duration;
 
 use crate::config::BridgeCfg;
 
@@ -44,112 +43,23 @@ pub struct BridgeData {
 
 pub struct Bridge {
     cfg: BridgeCfg,
+    /// The worker only holds a `Weak` to this slot, so replacing or dropping it
+    /// is what stops the worker.
     shared: Arc<Mutex<BridgeData>>,
-    stop: Option<Arc<AtomicBool>>,
-    handle: Option<JoinHandle<()>>,
-    /// Workers from an earlier configuration that were still inside a poll
-    /// when configure() returned. They see the stop flag and exit on their
-    /// own; a later configure/drop joins the ones that have finished.
-    retiring: Vec<JoinHandle<()>>,
 }
 
 impl Bridge {
     pub fn start(cfg: &BridgeCfg) -> Self {
-        let mut bridge = Self {
-            cfg: cfg.clone(),
-            shared: Arc::new(Mutex::new(BridgeData::default())),
-            stop: None,
-            handle: None,
-            retiring: Vec::new(),
-        };
-        bridge.spawn();
-        bridge
+        Self { cfg: cfg.clone(), shared: spawn_worker(cfg) }
     }
 
-    /// Applies new [bridge] settings from a reloaded config, like
-    /// GpuReader::configure. Only a change of source or URL restarts the
-    /// worker. The old worker is told to stop but not joined here: it may be
-    /// inside the LHM HTTP request, whose timeouts are bounded but long
-    /// enough to freeze the panel if the UI thread waited. The data slot is
-    /// replaced first so nothing from the old source can be shown afterwards.
+    /// Applies `[bridge]` settings from a reloaded config, like
+    /// `GpuReader::configure`. The new slot starts empty, so nothing from the
+    /// old source is shown, and the old worker is never waited for: it may be
+    /// inside an HTTP request, and this runs on the UI thread.
     pub fn configure(&mut self, cfg: &BridgeCfg) {
-        if self.cfg == *cfg {
-            return;
-        }
-        self.cfg = cfg.clone();
-        self.stop_worker();
-        self.shared = Arc::new(Mutex::new(BridgeData::default()));
-        self.spawn();
-    }
-
-    fn stop_worker(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            stop.store(true, Ordering::Relaxed);
-        }
-        if let Some(handle) = self.handle.take() {
-            if handle.is_finished() {
-                let _ = handle.join();
-            } else {
-                self.retiring.push(handle);
-            }
-        }
-        let mut i = 0;
-        while i < self.retiring.len() {
-            if self.retiring[i].is_finished() {
-                let handle = self.retiring.swap_remove(i);
-                let _ = handle.join();
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    fn spawn(&mut self) {
-        if self.cfg.source == "none" {
-            return;
-        }
-        let want_hwinfo = matches!(self.cfg.source.as_str(), "auto" | "hwinfo");
-        let want_lhm = matches!(self.cfg.source.as_str(), "auto" | "lhm");
-        let url = self.cfg.lhm_url.clone();
-        let out = Arc::clone(&self.shared);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
-
-        let spawned = thread::Builder::new().name("vitals-bridge".into()).spawn(move || {
-            while !stop_flag.load(Ordering::Relaxed) {
-                let mut data = BridgeData::default();
-                if want_hwinfo && let Some(d) = hwinfo::read() {
-                    data = d;
-                }
-                if data.cpu_temp_c.is_none()
-                    && want_lhm
-                    && !stop_flag.load(Ordering::Relaxed)
-                    && let Some(d) = lhm::read(&url)
-                {
-                    data = d;
-                }
-                // The reload may have happened while a read was in flight:
-                // do not publish a reading that belongs to the old source.
-                if stop_flag.load(Ordering::Relaxed) {
-                    break;
-                }
-                if let Ok(mut g) = out.lock() {
-                    *g = data;
-                }
-                // Bridge data moves slowly and both paths cost more than a
-                // native read, so it runs at half the UI rate. Sleep in
-                // slices so a saved config stops the worker promptly
-                // instead of waiting out the whole interval.
-                let until = Instant::now() + Duration::from_millis(2000);
-                while !stop_flag.load(Ordering::Relaxed) && Instant::now() < until {
-                    thread::sleep(Duration::from_millis(50));
-                }
-            }
-        });
-
-        if let Ok(handle) = spawned {
-            self.stop = Some(stop);
-            self.handle = Some(handle);
+        if self.cfg != *cfg {
+            *self = Self::start(cfg);
         }
     }
 
@@ -158,20 +68,45 @@ impl Bridge {
     }
 }
 
-impl Drop for Bridge {
-    fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            stop.store(true, Ordering::Relaxed);
-        }
-        // Signal first, then join: a poll inside the HTTP client finishes
-        // within its short timeouts, and no worker outlives the Bridge.
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-        for handle in self.retiring.drain(..) {
-            let _ = handle.join();
-        }
+fn spawn_worker(cfg: &BridgeCfg) -> Arc<Mutex<BridgeData>> {
+    let shared = Arc::new(Mutex::new(BridgeData::default()));
+    if cfg.source == "none" {
+        return shared;
     }
+
+    let want_hwinfo = matches!(cfg.source.as_str(), "auto" | "hwinfo");
+    let want_lhm = matches!(cfg.source.as_str(), "auto" | "lhm");
+    let url = cfg.lhm_url.clone();
+    let slot = Arc::downgrade(&shared);
+
+    thread::Builder::new()
+        .name("vitals-bridge".into())
+        .spawn(move || {
+            while slot.strong_count() > 0 {
+                let mut data = BridgeData::default();
+                if want_hwinfo && let Some(d) = hwinfo::read() {
+                    data = d;
+                }
+                if data.cpu_temp_c.is_none()
+                    && want_lhm
+                    && let Some(d) = lhm::read(&url)
+                {
+                    data = d;
+                }
+                // The settings may have changed while the read was in flight.
+                let Some(out) = slot.upgrade() else { return };
+                if let Ok(mut g) = out.lock() {
+                    *g = data;
+                }
+                drop(out);
+                // Bridge data moves slowly and both paths cost more than a
+                // native read, so it runs at half the UI rate.
+                thread::sleep(Duration::from_millis(2000));
+            }
+        })
+        .ok();
+
+    shared
 }
 
 /// Scores a temperature label so the most representative CPU sensor wins,
@@ -559,15 +494,6 @@ mod tests {
         assert_eq!(gpu_temp_score("GPU Memory"), 0);
     }
 
-    #[test]
-    fn bridge_settings_only_change_when_source_or_url_changes() {
-        let a = BridgeCfg { source: "lhm".into(), lhm_url: "http://127.0.0.1:8085/data.json".into() };
-        let same = a.clone();
-        assert_eq!(a, same);
-        assert_ne!(a, BridgeCfg { source: "hwinfo".into(), ..same.clone() });
-        assert_ne!(a, BridgeCfg { lhm_url: "http://127.0.0.1:8086/data.json".into(), ..same });
-    }
-
     fn lhm_stub(temp: &'static str) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -606,6 +532,11 @@ mod tests {
         assert_eq!(first.source, BridgeSource::Lhm);
         assert_eq!(first.cpu_temp_c, Some(41.0));
 
+        // Saving an unrelated setting must not blank the reading.
+        bridge.configure(&bridge.cfg.clone());
+        assert_eq!(bridge.snapshot().cpu_temp_c, Some(41.0));
+        let old_slot = Arc::downgrade(&bridge.shared);
+
         bridge.configure(&BridgeCfg { source: "lhm".into(), lhm_url: format!("http://{b}/data.json") });
         // The previous source's reading disappears immediately rather than
         // lingering until the new worker has answered.
@@ -614,5 +545,6 @@ mod tests {
         let second = wait_for(&bridge, Some(55.0));
         assert_eq!(second.source, BridgeSource::Lhm);
         assert_eq!(second.cpu_temp_c, Some(55.0));
+        assert!(old_slot.upgrade().is_none(), "the old worker must not keep its slot alive");
     }
 }

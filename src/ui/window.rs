@@ -586,11 +586,14 @@ temp via {} · {label}",
             return;
         }
         let dropped = (r.left, r.top);
-        self.manual_pos = Some(dropped);
+        self.manual_pos = None;
+        // A plain click on the panel also ends a size/move loop.
+        if dropped == self.anchor_position(r.right - r.left, r.bottom - r.top) {
+            return;
+        }
 
         let monitors = enumerate_monitors();
         if monitors.is_empty() {
-            self.manual_pos = None;
             return;
         }
         let idx = monitor_index_for_window(r, &monitors);
@@ -600,12 +603,17 @@ temp via {} · {label}",
             self.cfg.window.monitor = monitor;
             crate::config::patch_scalar("monitor", &monitor.to_string());
         }
+        // A panel dragged off the centre has no centre anchor to go back to.
+        if self.cfg.window.anchor == "center" {
+            self.cfg.window.anchor = "top-left".into();
+            crate::config::patch_scalar("anchor", "\"top-left\"");
+        }
         self.apply_dpi(m.dpi);
         self.surface = (0, 0); // repaint at the new scale's pixel size
 
-        // Measure at the new scale first: anchors on the right/bottom (and
-        // the centre) subtract the panel's pixel size, so using the dragged
-        // window's old size would let the panel drift on the next repaint.
+        // Measure at the new scale first: anchors on the right/bottom subtract
+        // the panel's pixel size, so the dragged window's old size would let
+        // the panel drift on the next repaint.
         let (w, h) = self.panel_size((r.right - r.left, r.bottom - r.top));
         let (mx, my) = position_to_margins(&self.cfg.window.anchor, m.rect, w, h, dropped.0, dropped.1, self.scale);
         self.cfg.window.margin_x = mx;
@@ -613,7 +621,6 @@ temp via {} · {label}",
         crate::config::patch_scalar("margin_x", &mx.to_string());
         crate::config::patch_scalar("margin_y", &my.to_string());
         self.watch.sync();
-        self.manual_pos = None;
         self.paint();
     }
 
@@ -738,8 +745,7 @@ fn scaled_margin(margin: i32, scale: f32) -> i32 {
 }
 
 /// Top-left corner of a panel on `monitor` for `anchor`, where margins are
-/// logical pixels scaled by `scale`. For `center`, margins are an offset from
-/// the monitor centre.
+/// logical pixels scaled by `scale`. `center` has no margins.
 fn anchor_to_position(
     anchor: &str,
     monitor: RECT,
@@ -750,27 +756,25 @@ fn anchor_to_position(
 ) -> (i32, i32) {
     let mx = scaled_margin(margin_x, scale);
     let my = scaled_margin(margin_y, scale);
-    let center_x = monitor.left + (monitor.right - monitor.left - width) / 2;
-    let center_y = monitor.top + (monitor.bottom - monitor.top - height) / 2;
     match anchor {
         "top-left" => (monitor.left + mx, monitor.top + my),
         "bottom-left" => (monitor.left + mx, monitor.bottom - height - my),
         "bottom-right" => (monitor.right - width - mx, monitor.bottom - height - my),
-        "center" => (center_x + mx, center_y + my),
+        "center" => (
+            monitor.left + (monitor.right - monitor.left - width) / 2,
+            monitor.top + (monitor.bottom - monitor.top - height) / 2,
+        ),
         _ => (monitor.right - width - mx, monitor.top + my), // top-right
     }
 }
 
 /// Inverse of `anchor_to_position`: the logical margins that put the panel's
-/// top-left corner at `(x, y)` on `monitor`.
+/// top-left corner at `(x, y)` on `monitor`, for the corner anchors.
 fn position_to_margins(anchor: &str, monitor: RECT, width: i32, height: i32, x: i32, y: i32, scale: f32) -> (i32, i32) {
-    let center_x = monitor.left + (monitor.right - monitor.left - width) / 2;
-    let center_y = monitor.top + (monitor.bottom - monitor.top - height) / 2;
     let (mx, my) = match anchor {
         "top-left" => (x - monitor.left, y - monitor.top),
         "bottom-left" => (x - monitor.left, monitor.bottom - height - y),
         "bottom-right" => (monitor.right - width - x, monitor.bottom - height - y),
-        "center" => (x - center_x, y - center_y),
         _ => (monitor.right - width - x, y - monitor.top),
     };
     let inv = 1.0 / scale.max(0.1);
@@ -967,11 +971,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() {
                     app.manual_pos = Some((r.left, r.top));
                 }
-                if dpi >= 48 {
-                    app.apply_dpi(dpi);
-                } else {
-                    app.refresh_scale();
-                }
+                app.apply_dpi(dpi);
             } else {
                 app.refresh_scale();
             }
@@ -1068,7 +1068,7 @@ fn handle_command(app: &mut App, id: usize) {
 mod tests {
     use super::*;
 
-    const ANCHORS: [&str; 5] = ["top-left", "top-right", "bottom-left", "bottom-right", "center"];
+    const CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-left", "bottom-right"];
     const SCALES: [f32; 9] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
     const MONITORS: [RECT; 4] = [
         RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
@@ -1078,10 +1078,10 @@ mod tests {
     ];
 
     #[test]
-    fn anchor_and_margin_math_round_trips_for_all_anchors_scales_and_monitor_origins() {
+    fn anchor_and_margin_math_round_trips_for_all_corners_scales_and_monitor_origins() {
         let (w, h) = (300, 420);
         let margins = (37, -18);
-        for anchor in ANCHORS {
+        for anchor in CORNERS {
             for scale in SCALES {
                 for monitor in MONITORS {
                     let pos = anchor_to_position(anchor, monitor, w, h, margins, scale);
@@ -1114,7 +1114,7 @@ mod tests {
     fn dropped_pixel_positions_round_trip_through_saved_margins() {
         let (w, h) = (300, 420);
         let positions = [(123, 456), (-1700, 80), (-2500, -1300), (2100, -150), (-1, -1)];
-        for anchor in ANCHORS {
+        for anchor in CORNERS {
             for scale in SCALES {
                 for monitor in MONITORS {
                     for (x, y) in positions {
@@ -1135,10 +1135,10 @@ mod tests {
     }
 
     #[test]
-    fn center_margins_are_an_offset_from_the_monitor_centre() {
+    fn center_ignores_margins() {
         let m = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
         let (x, y) = anchor_to_position("center", m, 300, 200, (10, -20), 2.0);
-        assert_eq!((x, y), (-1090, 400));
+        assert_eq!((x, y), (-1110, 440));
     }
 
     #[test]
