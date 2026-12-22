@@ -172,13 +172,13 @@ and save; the panel picks the change up within a second.
 [window]
 monitor       = 2            # 1 = primary display, 2 = second, ...
 anchor        = "top-right"  # top-left | top-right | bottom-left | bottom-right | center
-margin_x      = 24
+margin_x      = 24           # inset from the edge; ignored by center
 margin_y      = 24
 width         = 300          # logical pixels; scaled by the monitor's DPI
 opacity       = 1.0          # lower for a translucent panel
 click_through = true         # false lets you drag the panel with the mouse
 start_hidden  = false
-scale         = 1.0          # extra size multiplier on top of DPI scaling
+scale         = 1.0          # extra size multiplier on top of DPI scaling (0.25 to 8)
 
 [hotkey]
 toggle = "Win+Alt+O"

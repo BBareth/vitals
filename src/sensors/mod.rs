@@ -68,6 +68,14 @@ impl Sensors {
         }
     }
 
+    /// Applies settings from a reloaded config to the workers that outlive a
+    /// sample. GpuReader and Bridge both no-op when their own settings did
+    /// not change.
+    pub fn configure(&mut self, cfg: &Config) {
+        self.gpu.configure(gpu_settings(cfg));
+        self.bridge.configure(&cfg.bridge);
+    }
+
     pub fn sample(&mut self) -> Snapshot {
         let mut cpu = self.cpu.read();
         let b = self.bridge.snapshot();

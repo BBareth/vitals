@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-22
+
+### Fixed
+
+- `[bridge] source` and `lhm_url` now take effect when `config.toml` is saved,
+  like the rest of the config, instead of only at startup. The old bridge
+  worker is stopped and its last reading cleared, so the panel never keeps
+  showing a reading from the previous source.
+- Dragging the panel onto another monitor saves that monitor as
+  `[window] monitor`, switches to its DPI and recomputes the margins for the
+  new scale, so the panel stays where it was dropped after the repaint and
+  after a restart. A DPI change while dragging no longer snaps the panel back
+  to the old monitor.
+- A panel anchored to the centre no longer snaps back to the middle when it is
+  dragged. Dragging it switches `anchor` to `top-left` with matching margins.
+- Out-of-range values in `config.toml` are clamped when it is read: `scale`
+  to 0.25–8 (and NaN to 1), NaN `opacity` to 1, `width` to at most 4000, and
+  `interval_ms` to at most `u32::MAX`. A `scale = 0`, negative or NaN no
+  longer stops the overlay from starting. Unknown keys are still ignored
+  rather than resetting the rest of the file.
+
 ## [0.2.0] - 2026-11-29
 
 Any GPU, and a theme file for the look and layout.
@@ -75,6 +96,7 @@ always up.
   on purpose. The GPU section reads `nvidia restarting` for a moment instead of
   the whole panel disappearing.
 
-[Unreleased]: https://github.com/BBareth/vitals/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/BBareth/vitals/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/BBareth/vitals/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/BBareth/vitals/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/BBareth/vitals/releases/tag/v0.1.0

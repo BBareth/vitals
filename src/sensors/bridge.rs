@@ -8,6 +8,7 @@
 //! frame.
 
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use crate::config::BridgeCfg;
@@ -41,51 +42,71 @@ pub struct BridgeData {
 }
 
 pub struct Bridge {
+    cfg: BridgeCfg,
+    /// The worker only holds a `Weak` to this slot, so replacing or dropping it
+    /// is what stops the worker.
     shared: Arc<Mutex<BridgeData>>,
 }
 
 impl Bridge {
     pub fn start(cfg: &BridgeCfg) -> Self {
-        let shared = Arc::new(Mutex::new(BridgeData::default()));
-        if cfg.source == "none" {
-            return Self { shared };
+        Self { cfg: cfg.clone(), shared: spawn_worker(cfg) }
+    }
+
+    /// Applies `[bridge]` settings from a reloaded config, like
+    /// `GpuReader::configure`. The new slot starts empty, so nothing from the
+    /// old source is shown, and the old worker is never waited for: it may be
+    /// inside an HTTP request, and this runs on the UI thread.
+    pub fn configure(&mut self, cfg: &BridgeCfg) {
+        if self.cfg != *cfg {
+            *self = Self::start(cfg);
         }
-
-        let want_hwinfo = matches!(cfg.source.as_str(), "auto" | "hwinfo");
-        let want_lhm = matches!(cfg.source.as_str(), "auto" | "lhm");
-        let url = cfg.lhm_url.clone();
-        let out = Arc::clone(&shared);
-
-        std::thread::Builder::new()
-            .name("vitals-bridge".into())
-            .spawn(move || {
-                loop {
-                    let mut data = BridgeData::default();
-                    if want_hwinfo && let Some(d) = hwinfo::read() {
-                        data = d;
-                    }
-                    if data.cpu_temp_c.is_none()
-                        && want_lhm
-                        && let Some(d) = lhm::read(&url)
-                    {
-                        data = d;
-                    }
-                    if let Ok(mut g) = out.lock() {
-                        *g = data;
-                    }
-                    // Bridge data moves slowly and both paths cost more than a
-                    // native read, so it runs at half the UI rate.
-                    std::thread::sleep(Duration::from_millis(2000));
-                }
-            })
-            .ok();
-
-        Self { shared }
     }
 
     pub fn snapshot(&self) -> BridgeData {
         self.shared.lock().map(|g| g.clone()).unwrap_or_default()
     }
+}
+
+fn spawn_worker(cfg: &BridgeCfg) -> Arc<Mutex<BridgeData>> {
+    let shared = Arc::new(Mutex::new(BridgeData::default()));
+    if cfg.source == "none" {
+        return shared;
+    }
+
+    let want_hwinfo = matches!(cfg.source.as_str(), "auto" | "hwinfo");
+    let want_lhm = matches!(cfg.source.as_str(), "auto" | "lhm");
+    let url = cfg.lhm_url.clone();
+    let slot = Arc::downgrade(&shared);
+
+    thread::Builder::new()
+        .name("vitals-bridge".into())
+        .spawn(move || {
+            while slot.strong_count() > 0 {
+                let mut data = BridgeData::default();
+                if want_hwinfo && let Some(d) = hwinfo::read() {
+                    data = d;
+                }
+                if data.cpu_temp_c.is_none()
+                    && want_lhm
+                    && let Some(d) = lhm::read(&url)
+                {
+                    data = d;
+                }
+                // The settings may have changed while the read was in flight.
+                let Some(out) = slot.upgrade() else { return };
+                if let Ok(mut g) = out.lock() {
+                    *g = data;
+                }
+                drop(out);
+                // Bridge data moves slowly and both paths cost more than a
+                // native read, so it runs at half the UI rate.
+                thread::sleep(Duration::from_millis(2000));
+            }
+        })
+        .ok();
+
+    shared
 }
 
 /// Scores a temperature label so the most representative CPU sensor wins,
@@ -461,6 +482,9 @@ mod lhm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener};
+    use std::time::Instant;
 
     #[test]
     fn the_gpu_core_beats_the_hot_spot_and_memory_never_counts() {
@@ -468,5 +492,59 @@ mod tests {
         assert!(gpu_temp_score("GPU Temperature") > gpu_temp_score("GPU Hot Spot Temperature"));
         assert_eq!(gpu_temp_score("GPU Memory Junction Temperature"), 0);
         assert_eq!(gpu_temp_score("GPU Memory"), 0);
+    }
+
+    fn lhm_stub(temp: &'static str) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = format!(
+                    r#"{{"Text":"CPU","Children":[{{"Text":"Temperatures","Children":[{{"SensorId":"/amdcpu/0/temperature/0","Text":"Core (Tctl/Tdie)","Type":"Temperature","Value":"{temp} °C"}}]}}]}}"#
+                );
+                let resp =
+                    format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        addr
+    }
+
+    fn wait_for(bridge: &Bridge, want: Option<f32>) -> BridgeData {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let data = bridge.snapshot();
+            if data.cpu_temp_c == want || Instant::now() >= deadline {
+                return data;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn configuring_the_bridge_switches_source_and_clears_the_old_reading() {
+        let a = lhm_stub("41.0");
+        let b = lhm_stub("55.0");
+        let mut bridge = Bridge::start(&BridgeCfg { source: "lhm".into(), lhm_url: format!("http://{a}/data.json") });
+        let first = wait_for(&bridge, Some(41.0));
+        assert_eq!(first.source, BridgeSource::Lhm);
+        assert_eq!(first.cpu_temp_c, Some(41.0));
+
+        // Saving an unrelated setting must not blank the reading.
+        bridge.configure(&bridge.cfg.clone());
+        assert_eq!(bridge.snapshot().cpu_temp_c, Some(41.0));
+        let old_slot = Arc::downgrade(&bridge.shared);
+
+        bridge.configure(&BridgeCfg { source: "lhm".into(), lhm_url: format!("http://{b}/data.json") });
+        // The previous source's reading disappears immediately rather than
+        // lingering until the new worker has answered.
+        assert_eq!(bridge.snapshot().source, BridgeSource::None);
+
+        let second = wait_for(&bridge, Some(55.0));
+        assert_eq!(second.source, BridgeSource::Lhm);
+        assert_eq!(second.cpu_temp_c, Some(55.0));
+        assert!(old_slot.upgrade().is_none(), "the old worker must not keep its slot alive");
     }
 }
